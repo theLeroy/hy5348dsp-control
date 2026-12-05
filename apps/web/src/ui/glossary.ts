@@ -59,9 +59,11 @@ export const GLOSSARY = {
   Crossover:
     'Splits audio into frequency bands (Butterworth filter and/or DRC crossover freqs) for multi-way speakers.',
   'EQ slot':
-    'BLE effect slot id for the EQ blob (typically 0x8E…). Writes go to this slot, not the wire type id.',
-  'DRC slot': 'BLE effect slot id that holds the DRC parameter blob including crossover frequencies.',
-  'Butterworth slot': 'BLE effect slot id for the standalone Butterworth crossover effect.',
+    'BLE effect address for the EQ blob. On HY5348, A2DP music uses Music:Music Pre EQ at 0x93 (not the first type=0x04 slot 0x8E, which is DacLR:Dynamic EQ Low). Slot = 0x81+index from 00 80; names from 00 F9.',
+  'DRC slot':
+    'Read-only BLE effect address for the DRC blob (incl. crossover freqs) — filled from the effects probe (00 80). Slot = 0x81+index; typically 0x91 on HY5348.',
+  'Butterworth slot':
+    'Read-only BLE effect address for the Butterworth crossover — filled from the effects probe (00 80). Slot = 0x81+index; typically 0x9A on HY5348.',
   'Main HW mode': 'Main LED hardware mode index — selects how the LED driver interprets the RGB config.',
   Rhythm: 'Rhythm sync — LEDs react to audio energy when enabled on the board.',
   'Save flash': 'Write the current RGB config into device flash so it survives power cycles.',
@@ -69,12 +71,20 @@ export const GLOSSARY = {
   'AppMode BT': 'Set AppMode to normal Bluetooth music playback (standalone / leave TWS).',
   'MSG slave mode': 'Send the firmware TWS-slave-mode message used when configuring a slave speaker.',
   'TWS pairing': 'Send the TWS pairing message so two speakers can link as a wireless stereo pair.',
-  'Apply EQ':
-    'Write the full EQ blob to the effect slot, ask-detail, and compare parsed bands to what was sent.',
+  Save:
+    'Write the full EQ blob to Music Pre EQ (0x93) plus DacLR Pre/Out (0x94/0x95), ask-detail, and compare. RAM only — no reboot/flash required to hear. Stock pointType is 4.',
+  'Save to flash':
+    'Send 00 FD (EffectSaveFlash) so current EQ/DRC/effect RAM survives power cycles. Separate from Save (which only updates board RAM).',
+  'Save crossover':
+    'Write DRC crossover freqs and Butterworth cut/order/type/enable to board RAM, then ask-detail confirm. Enable follows the Filter on toggle (off = bypass). Edits stay in the UI until Save.',
   'Apply DRC blob':
-    'Write DRC crossover freqs to the DRC slot, ask-detail, and confirm freq1/freq2 match.',
+    'Write only the DRC crossover freqs to the DRC slot, ask-detail, and confirm freq1/freq2 match. Prefer Save crossover to write DRC + Butterworth together.',
   'Apply Butterworth':
-    'Write Butterworth cut/order/type, ask-detail, and confirm the board echoes the same params.',
+    'Write only Butterworth cut/order/type/enable (from Filter on), ask-detail, and confirm. Prefer Save crossover for a full write.',
+  'Reset crossover':
+    'Restore safe passthrough crossover defaults in the UI and immediately write Butterworth (enable=0) + DRC freqs to the board when connected — restores audio after a bad Save.',
+  'Reset all':
+    'Two-click confirm (no browser dialog). Loads built-in Default and restores volume, EQ (Music Pre 0x93–95, pointType 4), crossover/DRC (Butterworth bypass), RGB, and slots in the UI. When BLE is connected, writes those params to board RAM. Does not change TWS/AppMode and does not save to flash (00 FD).',
   'Ask RGB': 'Request the current RGB config from the device (opcode F5 notify).',
   'Apply RGB':
     'Send the full RGB config body (opcode F5), then ask F5 and compare — Board confirmed / mismatch / unconfirmed.',

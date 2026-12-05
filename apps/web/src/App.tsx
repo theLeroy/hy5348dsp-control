@@ -29,8 +29,10 @@ import {
   buildAppMode,
   buildButterworthPayload,
   buildDrcPayload,
+  buildEffectSaveFlash,
   buildEffectWrite,
   buildEqPayload,
+  buildMusicToneStep,
   buildMusicVolume,
   buildMute,
   buildRgbPayload,
@@ -45,7 +47,10 @@ import {
   AppMode,
   FuncControlType,
   HY5348_DEFAULT_SLOTS,
+  HY5348_MUSIC_EQ_POINT_TYPE,
+  musicAudibleEqSlots,
   Opcode,
+  resolveMusicEqSlot,
   SystemControlType,
 } from './protocol/opcodes'
 import {
@@ -161,7 +166,7 @@ function applyParsedNotify(
         ...prev,
         crossover: {
           ...prev.crossover,
-          filter: 'butterworth',
+          filter: parsed.crossover.enable ? 'butterworth' : 'off',
           cutFreqHz: parsed.crossover.cutFreqHz,
           filterOrder: parsed.crossover.filterOrder,
           filterType: parsed.crossover.filterType,
@@ -235,6 +240,11 @@ export default function App() {
   const [applyOnLoad, setApplyOnLoad] = useState(true)
   const [eqViewMode, setEqViewMode] = useState<EqViewMode>(readEqViewMode)
   const [eqApplyNote, setEqApplyNote] = useState<string | null>(null)
+  const [musicTone, setMusicTone] = useState({ bass: 7, mid: 7, treble: 7 })
+  const [xoverApplyNote, setXoverApplyNote] = useState<string | null>(null)
+  const [resetNote, setResetNote] = useState<string | null>(null)
+  /** In-UI arm for header Reset — avoids blocked `window.confirm` dialogs. */
+  const [resetArmed, setResetArmed] = useState(false)
   const [eqConfirm, setEqConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [drcConfirm, setDrcConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [butterConfirm, setButterConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
@@ -247,7 +257,7 @@ export default function App() {
   const butterSlotRef = useRef(butterSlot)
   const phaseRef = useRef(phase)
   const sessionRef = useRef(session)
-  const eqApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const resetArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const suppressIngestOpcodesRef = useRef<ReadonlySet<number>>(new Set())
   const eqConfirmFlightRef = useRef(createSingleFlightConfirm<BoardConfirmStatus>())
   const setConfirmForKind = useCallback((kind: BoardConfirmKind, status: BoardConfirmStatus) => {
@@ -288,12 +298,6 @@ export default function App() {
   useEffect(() => {
     sessionRef.current = session
   }, [session])
-
-  useEffect(() => {
-    return () => {
-      if (eqApplyTimerRef.current) clearTimeout(eqApplyTimerRef.current)
-    }
-  }, [])
 
   const setEqViewModePref = useCallback((mode: EqViewMode) => {
     setEqViewMode(mode)
@@ -338,10 +342,10 @@ export default function App() {
       if (parsed.kind === 'unknown') return
       setDevice((prev) => applyParsedNotify(prev, parsed))
       if (parsed.kind === 'effect-main') {
-        const eq = parsed.info.slots.find((s) => s.type === 0x04)
+        // Prefer Music:Music Pre EQ (0x93) — first type=0x04 is Dynamic EQ Low.
+        setEqSlot(resolveMusicEqSlot(parsed.info.slots))
         const drc = parsed.info.slots.find((s) => s.type === 0x02)
         const butter = parsed.info.slots.find((s) => s.type === 0x6f)
-        if (eq) setEqSlot(eq.slot)
         if (drc) setDrcSlot(drc.slot)
         if (butter) setButterSlot(butter.slot)
       }
@@ -437,12 +441,13 @@ export default function App() {
       const parsed = parseNotify(rx)
       results.push(`${probe.label}:${parsed.kind}`)
       if (parsed.kind === 'effect-main') {
-        const eq = parsed.info.slots.find((s) => s.type === 0x04)
-        if (eq) probedEqSlot = eq.slot
+        probedEqSlot = resolveMusicEqSlot(parsed.info.slots)
       }
     }
 
-    // Pull current EQ blob into the UI so live edits start from device state.
+    setEqSlot(probedEqSlot)
+
+    // Pull current EQ blob into the UI so the editor starts from device state.
     const eqPending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probedEqSlot, 1500)
     await ble.write(buildAskEffectDetail(probedEqSlot), `post-auth probe eq-0x${probedEqSlot.toString(16)}`)
     const eqRx = await eqPending
@@ -477,6 +482,12 @@ export default function App() {
         setButterConfirm(IDLE_CONFIRM)
         setRgbConfirm(IDLE_CONFIRM)
         setVolumeConfirm(IDLE_CONFIRM)
+        setResetNote(null)
+        setResetArmed(false)
+        if (resetArmTimerRef.current != null) {
+          clearTimeout(resetArmTimerRef.current)
+          resetArmTimerRef.current = null
+        }
         pushLog({ direction: 'info', label: 'Disconnected' })
       },
     })
@@ -542,64 +553,175 @@ export default function App() {
     }
   }
 
-  /** Full EQ slot write: `00 <slot> FF` + 53× LE-u16 (`buildEqPayload`). */
+  /**
+   * Full EQ write: `00 <slot> FF` + 53× LE-u16.
+   * Targets Music Pre EQ + DacLR Pre/Out (A2DP path) — not Dynamic EQ 0x8E–0x90.
+   * @returns true when writes completed (verify mismatch still counts as write OK).
+   */
   const applyFullEq = useCallback(
-    async (options?: { label?: string; verify?: boolean; snapshot?: DeviceSnapshot; slot?: number }) => {
+    async (options?: {
+      label?: string
+      verify?: boolean
+      snapshot?: DeviceSnapshot
+      slot?: number
+    }): Promise<boolean> => {
       const ble = sessionRef.current
       if (!ble || phaseRef.current !== 'ready') {
         setEqApplyNote('Connect BLE to push EQ to the board.')
-        return
+        return false
       }
       const snap = options?.snapshot ?? deviceRef.current
       const slot = options?.slot ?? eqSlotRef.current
+      const targets = musicAudibleEqSlots(slot)
       const label = options?.label ?? 'eq-full'
       const shouldVerify = options?.verify !== false
+      const pointType =
+        snap.eqPointType > 0 ? snap.eqPointType : HY5348_MUSIC_EQ_POINT_TYPE
       const expected: EqExpected = {
         enable: snap.eqEnable,
         pregainDb: snap.eqPregainDb,
-        pointType: snap.eqPointType,
+        pointType,
         bands: snap.eqBands,
       }
+      const payload = buildEqPayload({
+        bands: snap.eqBands,
+        pregainDb: snap.eqPregainDb,
+        pointType,
+        enable: snap.eqEnable,
+      })
       try {
-        await ble.write(
-          buildEffectWrite(
-            slot,
-            buildEqPayload({
-              bands: snap.eqBands,
-              pregainDb: snap.eqPregainDb,
-              pointType: snap.eqPointType,
-              enable: snap.eqEnable,
-            }),
-          ),
-          label,
+        for (const target of targets) {
+          await ble.write(
+            buildEffectWrite(target, payload),
+            targets.length > 1 ? `${label}@0x${target.toString(16)}` : label,
+          )
+        }
+        const slotList = targets.map((s) => `0x${s.toString(16)}`).join('+')
+        setEqApplyNote(
+          targets.length > 1
+            ? `Wrote EQ → ${slotList} (Music Pre + DacLR)`
+            : `Wrote EQ → slot ${slotList}`,
         )
-        setEqApplyNote(`Wrote EQ → slot 0x${slot.toString(16)}`)
         setError(null)
-        if (!shouldVerify) return
+        if (!shouldVerify) return true
         setConfirmForKind('eq', pendingConfirm('eq'))
+        const verifySlot = targets.includes(HY5348_DEFAULT_SLOTS.eq)
+          ? HY5348_DEFAULT_SLOTS.eq
+          : targets[0] ?? slot
         const status = await eqConfirmFlightRef.current(() =>
-          confirmEqAgainstBoard(ble, slot, expected),
+          confirmEqAgainstBoard(ble, verifySlot, expected),
         )
         if (status) setConfirmForKind('eq', status)
+        return true
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         setError(message)
         setEqApplyNote(null)
         setConfirmForKind('eq', unconfirmedStatus('eq', message))
         pushLog({ direction: 'error', label: message })
+        return false
       }
     },
     [confirmEqAgainstBoard, pushLog, setConfirmForKind],
   )
 
-  const scheduleEqApply = useCallback(() => {
-    if (eqApplyTimerRef.current) clearTimeout(eqApplyTimerRef.current)
-    eqApplyTimerRef.current = setTimeout(() => {
-      eqApplyTimerRef.current = null
-      // Verify after debounce settles; single-flight coalesces overlapping asks.
-      void applyFullEq({ label: 'eq-live', verify: true })
-    }, 220)
+  /** Moderate +4 dB @ 1 kHz — mild diagnostic for audible Music Pre EQ path. */
+  const applyEqAudibleTest = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setEqApplyNote('Connect BLE for EQ audible test.')
+      return
+    }
+    const EQ_TEST_GAIN_DB = 4
+    const EQ_TEST_BAND_INDEX = 5 // ~1 kHz (band 6, 1-based)
+    const testBands = deviceRef.current.eqBands.map((band) => ({
+      ...band,
+      enabled: true,
+      gainDb: band.index === EQ_TEST_BAND_INDEX ? EQ_TEST_GAIN_DB : 0,
+      filterType: 0,
+      frequencyHz: band.index === EQ_TEST_BAND_INDEX ? 1000 : band.frequencyHz,
+    }))
+    const snapshot: DeviceSnapshot = {
+      ...deviceRef.current,
+      eqEnable: true,
+      eqPregainDb: 0,
+      eqPointType: HY5348_MUSIC_EQ_POINT_TYPE,
+      eqBands: testBands,
+    }
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    const ok = await applyFullEq({
+      label: 'eq-audible-test',
+      verify: true,
+      snapshot,
+      slot: HY5348_DEFAULT_SLOTS.eq,
+    })
+    if (!ok) {
+      setEqApplyNote('EQ test write failed — see error / log.')
+      return
+    }
+    setEqApplyNote(
+      (prev) =>
+        `${prev ?? 'EQ test'} · +${EQ_TEST_GAIN_DB} dB @ 1 kHz (band 6) @ Music Pre EQ — play music; no reboot / flash needed`,
+    )
   }, [applyFullEq])
+
+  /** Write flat EQ (0 dB bands + pregain) to undo the audible test immediately. */
+  const applyEqAudibleTestFlat = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setEqApplyNote('Connect BLE for EQ flat undo.')
+      return
+    }
+    const defaults = createDefaultProfileParams()
+    const snapshot: DeviceSnapshot = {
+      ...deviceRef.current,
+      eqEnable: true,
+      eqPregainDb: defaults.eqPregainDb,
+      eqPointType: HY5348_MUSIC_EQ_POINT_TYPE,
+      eqBands: defaults.eqBands,
+    }
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    setEqSlot(defaults.eqSlot)
+    eqSlotRef.current = defaults.eqSlot
+    const ok = await applyFullEq({
+      label: 'eq-audible-test-flat',
+      verify: true,
+      snapshot,
+      slot: HY5348_DEFAULT_SLOTS.eq,
+    })
+    if (!ok) {
+      setEqApplyNote('EQ flat write failed — see error / log.')
+      return
+    }
+    setEqApplyNote(
+      (prev) =>
+        `${prev ?? 'EQ flat'} · 0 dB bands + pregain @ Music Pre EQ (0x93–95) — test boost undone`,
+    )
+  }, [applyFullEq])
+
+  const applyMusicTone = useCallback(
+    async (which: 'bass' | 'mid' | 'treble', step: number) => {
+      const ble = sessionRef.current
+      if (!ble || phaseRef.current !== 'ready') {
+        setError('Connect BLE for music tone')
+        return
+      }
+      try {
+        await ble.write(buildMusicToneStep(which, step), `music-${which}=${step}`)
+        setEqApplyNote(
+          `Music ${which} step ${step}/15 (F0) — stock simple EQ path; live, no Save needed`,
+        )
+        setError(null)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        setError(message)
+        pushLog({ direction: 'error', label: message })
+      }
+    },
+    [pushLog],
+  )
 
   const applyDrcBlob = useCallback(async () => {
     const ble = sessionRef.current
@@ -649,17 +771,22 @@ export default function App() {
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setButterConfirm(unconfirmedStatus('butterworth', 'not connected'))
-      return
+      return false
     }
     const snap = deviceRef.current
     const slot = butterSlotRef.current
-    const expected = butterworthExpectedFromCrossover(snap.crossover, true)
+    // Respect UI filter on/off — forcing enable=1 was what silenced A2DP (LP @ low cut).
+    const expected = butterworthExpectedFromCrossover(
+      snap.crossover,
+      snap.crossover.filter !== 'off',
+    )
     setButterConfirm(pendingConfirm('butterworth'))
     try {
       await ble.write(
         buildEffectWrite(
           slot,
           buildButterworthPayload({
+            enable: expected.enable,
             cutFreqHz: expected.cutFreqHz,
             filterOrder: expected.filterOrder,
             filterType: expected.filterType,
@@ -672,7 +799,7 @@ export default function App() {
         setButterConfirm(
           unconfirmedStatus('butterworth', parsed ? `unexpected ${parsed.kind}` : 'no notify'),
         )
-        return
+        return false
       }
       const diff = compareButterworth(expected, {
         cutFreqHz: parsed.crossover.cutFreqHz,
@@ -681,19 +808,57 @@ export default function App() {
         enable: parsed.crossover.enable,
       })
       setButterConfirm(diff ? mismatchStatus('butterworth', diff) : confirmedStatus('butterworth'))
+      return !diff
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       setButterConfirm(unconfirmedStatus('butterworth', message))
       pushLog({ direction: 'error', label: message })
+      return false
     }
   }, [askEffectDetailParsed, pushLog])
 
-  const applyRgb = useCallback(async () => {
+  /** Save DRC freqs + Butterworth (enable from filter on/off) to board RAM. */
+  const saveCrossover = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote('Connect BLE to save crossover to the board.')
+      setDrcConfirm(unconfirmedStatus('drc', 'not connected'))
+      setButterConfirm(unconfirmedStatus('butterworth', 'not connected'))
+      return
+    }
+    setXoverApplyNote('Saving crossover (DRC + Butterworth)…')
+    setError(null)
+    try {
+      await applyDrcBlob()
+      const butterOk = await applyButterworth()
+      const snap = deviceRef.current
+      const butterLabel =
+        snap.crossover.filter === 'off'
+          ? 'Butterworth bypassed (enable=0)'
+          : `Butterworth on · cut ${snap.crossover.cutFreqHz} Hz`
+      setXoverApplyNote(
+        butterOk
+          ? `Crossover saved: DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel}`
+          : `Crossover save finished with Butterworth confirm issue — see status below.`,
+      )
+      pushLog({
+        direction: 'info',
+        label: `Save crossover → DRC + Butterworth (${snap.crossover.filter})`,
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setXoverApplyNote(`Crossover save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [applyButterworth, applyDrcBlob, pushLog])
+
+  const applyRgb = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setRgbConfirm(unconfirmedStatus('rgb', 'not connected'))
-      return
+      return false
     }
     const expected = deviceRef.current.rgb
     setRgbConfirm(pendingConfirm('rgb'))
@@ -710,24 +875,26 @@ export default function App() {
       })
       if (!parsed || parsed.kind !== 'rgb') {
         setRgbConfirm(unconfirmedStatus('rgb', parsed ? `unexpected ${parsed.kind}` : 'no notify'))
-        return
+        return false
       }
       const diff = compareRgb(expected, parsed.rgb)
       setRgbConfirm(diff ? mismatchStatus('rgb', diff) : confirmedStatus('rgb'))
+      return true
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       setRgbConfirm(unconfirmedStatus('rgb', message))
       pushLog({ direction: 'error', label: message })
+      return false
     }
   }, [pushLog, withSuppressedIngest])
 
   const applyMusicVolume = useCallback(
-    async (volume: number) => {
+    async (volume: number): Promise<boolean> => {
       const ble = sessionRef.current
       if (!ble || phaseRef.current !== 'ready') {
         setVolumeConfirm(unconfirmedStatus('volume', 'not connected'))
-        return
+        return false
       }
       const expected = Math.max(0, Math.min(100, Math.round(volume)))
       setVolumeConfirm(pendingConfirm('volume'))
@@ -745,15 +912,17 @@ export default function App() {
         })
         if (!parsed || parsed.kind !== 'func-control') {
           setVolumeConfirm(unconfirmedStatus('volume', 'no F0 MusicVol notify'))
-          return
+          return false
         }
         const diff = compareVolume(expected, parsed.info.value)
         setVolumeConfirm(diff ? mismatchStatus('volume', diff) : confirmedStatus('volume'))
+        return true
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         setError(message)
         setVolumeConfirm(unconfirmedStatus('volume', message))
         pushLog({ direction: 'error', label: message })
+        return false
       }
     },
     [pushLog, withSuppressedIngest],
@@ -764,7 +933,7 @@ export default function App() {
       const nextBands = prev.eqBands.map((band) =>
         band.index === index ? { ...band, ...patch } : band,
       )
-      // Editing a band implies the effect should be active on-wire.
+      // Editing a band implies the effect should be active when Save writes to the board.
       const next: DeviceSnapshot = {
         ...prev,
         eqBands: nextBands,
@@ -773,7 +942,6 @@ export default function App() {
       deviceRef.current = next
       return next
     })
-    scheduleEqApply()
   }
 
   const updatePregain = (pregainDb: number) => {
@@ -782,14 +950,17 @@ export default function App() {
       deviceRef.current = next
       return next
     })
-    scheduleEqApply()
   }
 
   const updateCrossover = useCallback((patch: Partial<CrossoverState>) => {
-    setDevice((prev) => ({
-      ...prev,
-      crossover: { ...prev.crossover, ...patch },
-    }))
+    setDevice((prev) => {
+      const next: DeviceSnapshot = {
+        ...prev,
+        crossover: { ...prev.crossover, ...patch },
+      }
+      deviceRef.current = next
+      return next
+    })
   }, [])
 
   const updateEqEnable = (eqEnable: boolean) => {
@@ -798,31 +969,359 @@ export default function App() {
       deviceRef.current = next
       return next
     })
-    scheduleEqApply()
   }
 
-  /** Restore factory / Profiles “Default” EQ (bands, pregain, enable, pointType). */
-  const resetEq = useCallback(() => {
+  /**
+   * Restore Default flat EQ in the UI and write 0x93–95 when connected
+   * (same path as EQ test flat — restores sound after a loud test).
+   */
+  const resetEq = useCallback(async () => {
     const defaults = createDefaultProfileParams()
     const snapshot: DeviceSnapshot = {
       ...deviceRef.current,
       eqBands: defaults.eqBands,
       eqPregainDb: defaults.eqPregainDb,
-      eqPointType: defaults.eqPointType,
+      eqPointType: HY5348_MUSIC_EQ_POINT_TYPE,
       eqEnable: true,
     }
     deviceRef.current = snapshot
     setDevice(snapshot)
-    if (eqApplyTimerRef.current) {
-      clearTimeout(eqApplyTimerRef.current)
-      eqApplyTimerRef.current = null
+    setEqSlot(defaults.eqSlot)
+    eqSlotRef.current = defaults.eqSlot
+    setEqConfirm(IDLE_CONFIRM)
+
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setEqApplyNote(
+        'Reset EQ UI to flat defaults. Connect BLE, then press Reset again to write Music Pre EQ (0x93–95).',
+      )
+      return
     }
-    if (sessionRef.current && phaseRef.current === 'ready') {
-      void applyFullEq({ label: 'eq-reset', verify: true, snapshot })
-    } else {
-      setEqApplyNote('Reset to default EQ')
+
+    setEqApplyNote('Writing flat default EQ to Music Pre EQ (0x93–95)…')
+    const ok = await applyFullEq({
+      label: 'eq-reset-flat',
+      verify: true,
+      snapshot,
+      slot: HY5348_DEFAULT_SLOTS.eq,
+    })
+    if (!ok) {
+      setEqApplyNote('Reset EQ UI done; board write failed — see error / log.')
+      return
     }
+    setEqApplyNote('Reset EQ written flat to Music Pre EQ (0x93–95).')
   }, [applyFullEq])
+
+  /**
+   * Restore safe passthrough crossover defaults in the UI and immediately write
+   * Butterworth (enable=0) + DRC freqs to the board when connected — restores
+   * audio after a bad Apply.
+   */
+  const resetCrossover = useCallback(async () => {
+    const defaults = createDefaultProfileParams()
+    const xo = defaults.crossover
+    const snapshot: DeviceSnapshot = {
+      ...deviceRef.current,
+      crossover: { ...xo },
+    }
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    setDrcSlot(defaults.drcSlot)
+    setButterSlot(defaults.butterSlot)
+    setDrcConfirm(IDLE_CONFIRM)
+    setButterConfirm(IDLE_CONFIRM)
+
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote(
+        'Reset crossover UI to safe defaults (Butterworth bypass). Connect BLE, then press Reset crossover again to write the board.',
+      )
+      return
+    }
+
+    setXoverApplyNote('Writing safe crossover defaults to board…')
+    setDrcConfirm(pendingConfirm('drc'))
+    setButterConfirm(pendingConfirm('butterworth'))
+    try {
+      const butterExpected = butterworthExpectedFromCrossover(xo, false)
+      await ble.write(
+        buildEffectWrite(
+          defaults.butterSlot,
+          buildButterworthPayload({
+            enable: false,
+            cutFreqHz: butterExpected.cutFreqHz,
+            filterOrder: butterExpected.filterOrder,
+            filterType: butterExpected.filterType,
+          }),
+        ),
+        'butterworth-reset-bypass',
+      )
+      const butterParsed = await askEffectDetailParsed(
+        ble,
+        defaults.butterSlot,
+        `ask-effect-${defaults.butterSlot}`,
+      )
+      if (!butterParsed || butterParsed.kind !== 'butterworth') {
+        setButterConfirm(
+          unconfirmedStatus(
+            'butterworth',
+            butterParsed ? `unexpected ${butterParsed.kind}` : 'no notify',
+          ),
+        )
+      } else {
+        const butterDiff = compareButterworth(butterExpected, {
+          cutFreqHz: butterParsed.crossover.cutFreqHz,
+          filterOrder: butterParsed.crossover.filterOrder,
+          filterType: butterParsed.crossover.filterType,
+          enable: butterParsed.crossover.enable,
+        })
+        setButterConfirm(
+          butterDiff ? mismatchStatus('butterworth', butterDiff) : confirmedStatus('butterworth'),
+        )
+      }
+
+      const drcExpected = {
+        crossoverFreq1Hz: xo.freq1Hz,
+        crossoverFreq2Hz: xo.freq2Hz,
+        enable: true as const,
+      }
+      await ble.write(
+        buildEffectWrite(
+          defaults.drcSlot,
+          buildDrcPayload({
+            crossoverFreq1Hz: drcExpected.crossoverFreq1Hz,
+            crossoverFreq2Hz: drcExpected.crossoverFreq2Hz,
+          }),
+        ),
+        'drc-crossover-reset',
+      )
+      const drcParsed = await askEffectDetailParsed(
+        ble,
+        defaults.drcSlot,
+        `ask-effect-${defaults.drcSlot}`,
+      )
+      if (!drcParsed || drcParsed.kind !== 'drc') {
+        setDrcConfirm(
+          unconfirmedStatus('drc', drcParsed ? `unexpected ${drcParsed.kind}` : 'no notify'),
+        )
+      } else {
+        const drcDiff = compareDrc(drcExpected, {
+          crossoverFreq1Hz: drcParsed.crossoverFreq1Hz,
+          crossoverFreq2Hz: drcParsed.crossoverFreq2Hz,
+          enable: drcParsed.enable,
+        })
+        setDrcConfirm(drcDiff ? mismatchStatus('drc', drcDiff) : confirmedStatus('drc'))
+      }
+
+      setXoverApplyNote(
+        'Reset crossover written: Butterworth bypass (enable=0), DRC 80/120 Hz. Play music to confirm.',
+      )
+      pushLog({ direction: 'info', label: 'Reset crossover → board (Butterworth bypass + DRC defaults)' })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setDrcConfirm(unconfirmedStatus('drc', message))
+      setButterConfirm(unconfirmedStatus('butterworth', message))
+      setXoverApplyNote(`Reset crossover UI done; board write failed: ${message}`)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [askEffectDetailParsed, pushLog])
+
+  const clearResetArm = useCallback(() => {
+    if (resetArmTimerRef.current != null) {
+      clearTimeout(resetArmTimerRef.current)
+      resetArmTimerRef.current = null
+    }
+    setResetArmed(false)
+  }, [])
+
+  /**
+   * Header Reset: select built-in Default, restore every profile field in the UI,
+   * and when BLE is ready write volume + EQ (0x93–95) + safe crossover + RGB to
+   * board RAM. Uses a two-click in-UI arm (no `window.confirm` — those dialogs
+   * are often blocked). Never auto-flashes (00 FD). Leaves TWS / AppMode alone.
+   */
+  const resetAllSettings = useCallback(async () => {
+    if (!resetArmed) {
+      setResetArmed(true)
+      setResetNote(
+        'Click Confirm reset to restore Default (and write the board if connected). Auto-cancels in 6s.',
+      )
+      if (resetArmTimerRef.current != null) clearTimeout(resetArmTimerRef.current)
+      resetArmTimerRef.current = setTimeout(() => {
+        resetArmTimerRef.current = null
+        setResetArmed(false)
+        setResetNote(null)
+      }, 6000)
+      return
+    }
+    clearResetArm()
+
+    const defaults = createDefaultProfileParams()
+    const snapshot = applyProfileToDevice(deviceRef.current, {
+      ...defaults,
+      eqPointType: HY5348_MUSIC_EQ_POINT_TYPE,
+    })
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    setEqSlot(defaults.eqSlot)
+    setDrcSlot(defaults.drcSlot)
+    setButterSlot(defaults.butterSlot)
+    eqSlotRef.current = defaults.eqSlot
+    drcSlotRef.current = defaults.drcSlot
+    butterSlotRef.current = defaults.butterSlot
+    setSelectedProfileId(DEFAULT_PROFILE_ID)
+    setProfileNameDraft('Default')
+    setProfileNote('Selected built-in Default profile.')
+    setEqApplyNote(null)
+    setXoverApplyNote(null)
+    setEqConfirm(IDLE_CONFIRM)
+    setDrcConfirm(IDLE_CONFIRM)
+    setButterConfirm(IDLE_CONFIRM)
+    setRgbConfirm(IDLE_CONFIRM)
+    setVolumeConfirm(IDLE_CONFIRM)
+
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setResetNote(
+        'Reset UI to Default (volume, EQ, crossover, RGB). Connect BLE, then press Reset → Confirm reset to write the board.',
+      )
+      pushLog({ direction: 'info', label: 'Reset all → Default (UI only)' })
+      return
+    }
+
+    setResetNote('Writing Default profile to board (RAM only — not flash)…')
+    pushLog({ direction: 'info', label: 'Reset all → Default (writing board RAM)' })
+
+    const xo = defaults.crossover
+    setButterConfirm(pendingConfirm('butterworth'))
+    setDrcConfirm(pendingConfirm('drc'))
+    try {
+      // Audio safety first: Butterworth bypass + DRC defaults (same as Reset crossover).
+      const butterExpected = butterworthExpectedFromCrossover(xo, false)
+      await ble.write(
+        buildEffectWrite(
+          defaults.butterSlot,
+          buildButterworthPayload({
+            enable: false,
+            cutFreqHz: butterExpected.cutFreqHz,
+            filterOrder: butterExpected.filterOrder,
+            filterType: butterExpected.filterType,
+          }),
+        ),
+        'butterworth-reset-all-bypass',
+      )
+      const butterParsed = await askEffectDetailParsed(
+        ble,
+        defaults.butterSlot,
+        `ask-effect-${defaults.butterSlot}`,
+      )
+      if (!butterParsed || butterParsed.kind !== 'butterworth') {
+        setButterConfirm(
+          unconfirmedStatus(
+            'butterworth',
+            butterParsed ? `unexpected ${butterParsed.kind}` : 'no notify',
+          ),
+        )
+      } else {
+        const butterDiff = compareButterworth(butterExpected, {
+          cutFreqHz: butterParsed.crossover.cutFreqHz,
+          filterOrder: butterParsed.crossover.filterOrder,
+          filterType: butterParsed.crossover.filterType,
+          enable: butterParsed.crossover.enable,
+        })
+        setButterConfirm(
+          butterDiff ? mismatchStatus('butterworth', butterDiff) : confirmedStatus('butterworth'),
+        )
+      }
+
+      const drcExpected = {
+        crossoverFreq1Hz: xo.freq1Hz,
+        crossoverFreq2Hz: xo.freq2Hz,
+        enable: true as const,
+      }
+      await ble.write(
+        buildEffectWrite(
+          defaults.drcSlot,
+          buildDrcPayload({
+            crossoverFreq1Hz: drcExpected.crossoverFreq1Hz,
+            crossoverFreq2Hz: drcExpected.crossoverFreq2Hz,
+          }),
+        ),
+        'drc-reset-all',
+      )
+      const drcParsed = await askEffectDetailParsed(
+        ble,
+        defaults.drcSlot,
+        `ask-effect-${defaults.drcSlot}`,
+      )
+      if (!drcParsed || drcParsed.kind !== 'drc') {
+        setDrcConfirm(
+          unconfirmedStatus('drc', drcParsed ? `unexpected ${drcParsed.kind}` : 'no notify'),
+        )
+      } else {
+        const drcDiff = compareDrc(drcExpected, {
+          crossoverFreq1Hz: drcParsed.crossoverFreq1Hz,
+          crossoverFreq2Hz: drcParsed.crossoverFreq2Hz,
+          enable: drcParsed.enable,
+        })
+        setDrcConfirm(drcDiff ? mismatchStatus('drc', drcDiff) : confirmedStatus('drc'))
+      }
+
+      setXoverApplyNote(
+        'Reset crossover written: Butterworth bypass (enable=0), DRC 80/120 Hz.',
+      )
+
+      const volOk = await applyMusicVolume(defaults.musicVolume)
+      const eqOk = await applyFullEq({
+        label: 'eq-reset-all-default',
+        snapshot,
+        slot: HY5348_DEFAULT_SLOTS.eq,
+      })
+      const rgbOk = await applyRgb()
+
+      if (!volOk || !eqOk || !rgbOk) {
+        const failed = [
+          !volOk ? 'volume' : null,
+          !eqOk ? 'EQ' : null,
+          !rgbOk ? 'RGB' : null,
+        ].filter(Boolean)
+        setResetNote(
+          `Reset partial: crossover written; failed ${failed.join(', ')} — see confirm strip / error.`,
+        )
+        setEqApplyNote(eqOk ? 'Reset EQ written to board (Default).' : 'Reset EQ write failed.')
+        pushLog({
+          direction: 'error',
+          label: `Reset all → partial failure (${failed.join(', ')})`,
+        })
+        return
+      }
+
+      setEqApplyNote('Reset EQ written flat to Music Pre EQ (0x93–95).')
+      setResetNote(
+        'Reset written: Default volume, EQ (0x93–95), crossover (Butterworth bypass + DRC), RGB. Not saved to flash.',
+      )
+      pushLog({
+        direction: 'info',
+        label: 'Reset all → board (Default volume + EQ 0x93–95 + crossover bypass + RGB; no flash)',
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setButterConfirm(unconfirmedStatus('butterworth', message))
+      setDrcConfirm(unconfirmedStatus('drc', message))
+      setResetNote(`Reset UI done; board write failed: ${message}`)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [
+    applyFullEq,
+    applyMusicVolume,
+    applyRgb,
+    askEffectDetailParsed,
+    clearResetArm,
+    pushLog,
+    resetArmed,
+  ])
 
   const setTwsRole = async (role: Exclude<TwsRole, 'unknown'>) => {
     setDevice((d) => ({ ...d, twsRole: role, twsNetworking: role !== 'standalone' }))
@@ -838,18 +1337,15 @@ export default function App() {
 
   const applyProfileFrames = async (params: ProfileParams) => {
     await writeFrame(buildMusicVolume(params.musicVolume), `profile-vol-${params.musicVolume}`)
-    await writeFrame(
-      buildEffectWrite(
-        params.eqSlot,
-        buildEqPayload({
-          bands: params.eqBands,
-          pregainDb: params.eqPregainDb,
-          pointType: params.eqPointType,
-          enable: true,
-        }),
-      ),
-      'profile-eq',
-    )
+    const eqPayload = buildEqPayload({
+      bands: params.eqBands,
+      pregainDb: params.eqPregainDb,
+      pointType: params.eqPointType,
+      enable: true,
+    })
+    for (const target of musicAudibleEqSlots(params.eqSlot)) {
+      await writeFrame(buildEffectWrite(target, eqPayload), `profile-eq@0x${target.toString(16)}`)
+    }
     await writeFrame(
       buildEffectWrite(
         params.drcSlot,
@@ -864,6 +1360,7 @@ export default function App() {
       buildEffectWrite(
         params.butterSlot,
         buildButterworthPayload({
+          enable: params.crossover.filter !== 'off',
           cutFreqHz: params.crossover.cutFreqHz,
           filterOrder: params.crossover.filterOrder,
           filterType: params.crossover.filterType,
@@ -990,6 +1487,26 @@ export default function App() {
               Connect via Bluetooth
             </button>
           )}
+          <button
+            type="button"
+            className={`btn ghost reset-all-btn${resetArmed ? ' is-armed' : ''}`}
+            onClick={() => void resetAllSettings()}
+            title={tip('Reset all')}
+          >
+            {resetArmed ? 'Confirm reset' : 'Reset'}
+          </button>
+          {resetArmed ? (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                clearResetArm()
+                setResetNote(null)
+              }}
+            >
+              Cancel
+            </button>
+          ) : null}
           <span
             className={`status status-${phase}`}
             title={phase === 'discovering' ? tip('GATT') : undefined}
@@ -1003,6 +1520,16 @@ export default function App() {
             )}
           </span>
         </div>
+        {resetNote ? <p className="reset-note">{resetNote}</p> : null}
+        {resetNote || resetArmed ? (
+          <div className="reset-confirm-strip" aria-live="polite">
+            <BoardConfirmLine status={volumeConfirm} />
+            <BoardConfirmLine status={eqConfirm} />
+            <BoardConfirmLine status={drcConfirm} />
+            <BoardConfirmLine status={butterConfirm} />
+            <BoardConfirmLine status={rgbConfirm} />
+          </div>
+        ) : null}
         {error ? <p className="error">{error}</p> : null}
         <div className="meta-strip">
           {firmwareLabel ? <p className="meta-line">Firmware {firmwareLabel}</p> : null}
@@ -1201,29 +1728,28 @@ export default function App() {
               Equalizer (<Abbr term="EQ" />)
             </h2>
             <p className="section-copy">
-              Connected sessions <strong>live-apply</strong> band/
-              <Abbr term="Pregain">pregain</Abbr> changes (debounced) to slot{' '}
-              <code>0x{eqSlot.toString(16)}</code> as <code>00 {eqSlot.toString(16)} FF</code> + 53×
+              A2DP music uses <strong>Music Pre EQ</strong> slot{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code> (not Dynamic EQ{' '}
+              <code>0x8e</code>). Band / <Abbr term="Pregain">pregain</Abbr> edits stay in the UI
+              until <strong title={tip('Save')}>Save</strong>, which writes{' '}
+              <code>00 … FF</code> + 53×
               <Abbr term="LE" />-
-              <Abbr term="u16" />. After each settled write the UI asks detail and compares
-              (single-flight). Use <strong title={tip('Apply EQ')}>Apply EQ</strong> to push
-              immediately and confirm. Wire type{' '}
-              <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>; default slot{' '}
-              <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code>.
+              <Abbr term="u16" /> to{' '}
+              {musicAudibleEqSlots(eqSlot)
+                .map((s) => `0x${s.toString(16)}`)
+                .join('/')}{' '}
+              (Music Pre + DacLR) with stock <code>pointType={HY5348_MUSIC_EQ_POINT_TYPE}</code>.
+              No reboot — Save is RAM only. <strong title={tip('Save to flash')}>Save to flash</strong>{' '}
+              (<code>00 FD</code>) only for power-loss persistence. Wire type{' '}
+              <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>.
             </p>
             <div className="eq-toolbar">
               <div className="field-row">
                 <label title={tip('EQ slot')}>
                   <Abbr term="EQ slot" tabIndex={-1} />
-                  <ModValueInput
-                    aria-label="EQ slot"
-                    min={0x81}
-                    max={0xfb}
-                    step={1}
-                    value={eqSlot}
-                    onChange={setEqSlot}
-                    format={(v) => `0x${v.toString(16)}`}
-                  />
+                  <code className="slot-id-readonly" aria-label="EQ slot">
+                    0x{eqSlot.toString(16)}
+                  </code>
                 </label>
                 <label className="eq-master-enable">
                   Effect on
@@ -1247,7 +1773,10 @@ export default function App() {
                   type="button"
                   className="btn ghost"
                   onClick={() =>
-                    void writeFrame(buildAskEffectDetail(eqSlot), `ask-effect-${eqSlot}`)
+                    void writeFrame(
+                      buildAskEffectDetail(HY5348_DEFAULT_SLOTS.eq),
+                      `ask-effect-${HY5348_DEFAULT_SLOTS.eq}`,
+                    )
                   }
                 >
                   Ask detail
@@ -1256,19 +1785,75 @@ export default function App() {
                   type="button"
                   className="btn primary"
                   disabled={phase !== 'ready'}
-                  title={tip('Apply EQ')}
-                  onClick={() => void applyFullEq({ label: 'eq-apply', verify: true })}
+                  title={tip('Save')}
+                  onClick={() =>
+                    void applyFullEq({
+                      label: 'eq-save',
+                      verify: true,
+                      slot: HY5348_DEFAULT_SLOTS.eq,
+                    })
+                  }
                 >
-                  Apply EQ
+                  Save
                 </button>
                 <button
                   type="button"
                   className="btn ghost"
-                  title="Restore default EQ curve (flat bands, 0 dB pregain)"
-                  onClick={resetEq}
+                  disabled={phase !== 'ready'}
+                  title="Write +4 dB @ 1 kHz (band 6) to Music Pre EQ — mild audible path check"
+                  onClick={() => void applyEqAudibleTest()}
+                >
+                  EQ test +4 dB @ 1 kHz
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={phase !== 'ready'}
+                  title="Write flat EQ (0 dB bands + pregain) to Music Pre EQ — undo the test boost"
+                  onClick={() => void applyEqAudibleTestFlat()}
+                >
+                  EQ test flat
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={phase !== 'ready'}
+                  title={tip('Save to flash')}
+                  onClick={() => void writeFrame(buildEffectSaveFlash(), 'effect-save-fd')}
+                >
+                  Save to flash
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  title="Restore flat default EQ in the UI and write Music Pre EQ (0x93–95) when connected — same as EQ test flat"
+                  onClick={() => void resetEq()}
                 >
                   Reset
                 </button>
+              </div>
+              <div className="field-row music-tone-row" aria-label="Music tone (F0)">
+                <span className="field-label" title="Stock simple music EQ via F0 0x20–0x22 — live, no Save">
+                  Music tone
+                </span>
+                {(['bass', 'mid', 'treble'] as const).map((which) => (
+                  <label key={which}>
+                    {which}
+                    <input
+                      type="range"
+                      min={0}
+                      max={15}
+                      value={musicTone[which]}
+                      disabled={phase !== 'ready'}
+                      onChange={(e) => {
+                        const step = Number(e.target.value)
+                        setMusicTone((prev) => ({ ...prev, [which]: step }))
+                        void applyMusicTone(which, step)
+                      }}
+                    />
+                    <span className="tone-step">{musicTone[which]}</span>
+                  </label>
+                ))}
               </div>
               <div className="eq-view-label">
                 View
@@ -1318,39 +1903,43 @@ export default function App() {
               <Abbr term="Crossover" /> / <Abbr term="DRC" />
             </h2>
             <p className="section-copy">
-              <Abbr term="Butterworth" /> = 4× <Abbr term="u16" /> (
-              <code>enable, filterType, order, cutFreq</code>), type{' '}
-              <code>0x{EFFECT_TYPE_HINTS.butterworth.toString(16)}</code>, default slot{' '}
-              <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. DRC crossoverFreq1/2
-              sit inside the 27-word DRC blob (type{' '}
-              <code>0x{EFFECT_TYPE_HINTS.drc.toString(16)}</code>, slot{' '}
-              <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code>).
+              Edits stay in the UI until <strong title={tip('Save crossover')}>Save</strong>, which
+              writes <Abbr term="DRC" /> freqs + <Abbr term="Butterworth" /> (enable from{' '}
+              <em>Filter on</em>) to board RAM. Slots{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code> /{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. Leave Filter{' '}
+              <strong>off</strong> for full-range music. Silence after a bad Save? Use{' '}
+              <strong title={tip('Reset crossover')}>Reset crossover</strong>.
             </p>
+            {xoverApplyNote ? <p className="eq-apply-note">{xoverApplyNote}</p> : null}
             <CrossoverViz crossover={device.crossover} onChange={updateCrossover} />
             <div className="field-row">
               <label title={tip('DRC slot')}>
                 <Abbr term="DRC slot" tabIndex={-1} />
-                <ModValueInput
-                  aria-label="DRC slot"
-                  min={0x81}
-                  max={0xfb}
-                  step={1}
-                  value={drcSlot}
-                  onChange={setDrcSlot}
-                  format={(v) => `0x${v.toString(16)}`}
-                />
+                <code className="slot-id-readonly" aria-label="DRC slot">
+                  0x{drcSlot.toString(16)}
+                </code>
               </label>
               <label title={tip('Butterworth slot')}>
                 <Abbr term="Butterworth slot" tabIndex={-1} />
-                <ModValueInput
-                  aria-label="Butterworth slot"
-                  min={0x81}
-                  max={0xfb}
-                  step={1}
-                  value={butterSlot}
-                  onChange={setButterSlot}
-                  format={(v) => `0x${v.toString(16)}`}
-                />
+                <code className="slot-id-readonly" aria-label="Butterworth slot">
+                  0x{butterSlot.toString(16)}
+                </code>
+              </label>
+              <label className="eq-master-enable" title="When off, Save writes Butterworth enable=0 (bypass)">
+                Filter on
+                <button
+                  type="button"
+                  className={`eq-toggle-btn${device.crossover.filter !== 'off' ? ' is-on' : ''}`}
+                  aria-pressed={device.crossover.filter !== 'off'}
+                  onClick={() =>
+                    updateCrossover({
+                      filter: device.crossover.filter === 'off' ? 'butterworth' : 'off',
+                    })
+                  }
+                >
+                  {device.crossover.filter === 'off' ? 'Off' : 'On'}
+                </button>
               </label>
               <label title={tip('Butterworth')}>
                 Butterworth type
@@ -1374,6 +1963,23 @@ export default function App() {
                   ))}
                 </select>
               </label>
+              <button
+                type="button"
+                className="btn primary"
+                title={tip('Save crossover')}
+                disabled={phase !== 'ready'}
+                onClick={() => void saveCrossover()}
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                title={tip('Reset crossover')}
+                onClick={() => void resetCrossover()}
+              >
+                Reset crossover
+              </button>
             </div>
             <div className="field-row">
               <label title={tip('DRC Freq 1')}>
@@ -1412,12 +2018,12 @@ export default function App() {
               </label>
               <button
                 type="button"
-                className="btn primary"
+                className="btn ghost"
                 title={tip('Apply DRC blob')}
                 disabled={phase !== 'ready'}
                 onClick={() => void applyDrcBlob()}
               >
-                Apply DRC blob
+                Apply DRC only
               </button>
             </div>
             <BoardConfirmLine status={drcConfirm} />
@@ -1457,12 +2063,12 @@ export default function App() {
               </label>
               <button
                 type="button"
-                className="btn primary"
+                className="btn ghost"
                 title={tip('Apply Butterworth')}
                 disabled={phase !== 'ready'}
                 onClick={() => void applyButterworth()}
               >
-                Apply Butterworth
+                Apply Butterworth only
               </button>
             </div>
             <BoardConfirmLine status={butterConfirm} />

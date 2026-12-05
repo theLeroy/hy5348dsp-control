@@ -163,7 +163,7 @@ enum objects in `pp.txt`.
 | `F8` | TX/RX | Device resource | `00 F8` |
 | `F9` | TX/RX | Effect name (new) | |
 | `FA` | TX/RX | Device settings | Ask `00 FA`; Set `00 FA <type> <val…>` |
-| `FD` | TX | Effect save flash | `00 FD` |
+| `FD` | TX | Effect save flash | `00 FD` (`saveParamsToFlash`; persist only — live EQ writes do **not** require it or a reboot) |
 
 ### Sys MainInfo (`00 01` → `A5 5A 01 …`)
 
@@ -200,15 +200,16 @@ After applying settings, the web UI read-backs and compares (timeout **1.5 s** �
 
 | Setting | Write | Ask / wait | Compare |
 |---|---|---|---|
-| EQ | `00 <slot> FF` + 53×u16 | `00 <slot>` detail notify | enable, pregain, pointType, 10 bands |
+| EQ | `00 <slot> FF` + 53×u16 (web mirrors contiguous EQ siblings, e.g. `8E`–`90`) | `00 <slot>` detail notify | enable, pregain, pointType, 10 bands |
 | DRC xo | `00 <slot> FF` + DRC blob | `00 <slot>` | enable + crossoverFreq1/2 |
 | Butterworth | `00 <slot> FF` + 4×u16 | `00 <slot>` | enable, type, order, cutFreq |
 | RGB | `00 F5` + 104-byte body | `00 F5` notify | full `MvsRgbConfig` fields |
 | Music vol | `00 F0 00 <volLE16>` | wait `A5 5A F0` MusicVol (`type=0x00`) echo | volume 0–100 |
 
-EQ live-apply verifies after the debounce settles; overlapping asks are
-**single-flight** (latest expected snapshot wins). Verify asks suppress UI
-ingest for that opcode so a late notify cannot clobber in-progress edits.
+EQ writes to the board only when the user presses **Save** (not on every
+band/pregain/enable edit). Overlapping confirm asks are **single-flight**
+(latest expected snapshot wins). Verify asks suppress UI ingest for that
+opcode so a late notify cannot clobber in-progress edits.
 
 ### Func control (`00 F0 <type> <val_lo> <val_hi>`)
 
@@ -306,7 +307,11 @@ Notify frame (full GATT): `A5 5A 80 <len> 00 <count> <type_lo type_hi>×count �
 | `0x9A`–`0x9B` | `0x6F` | Butterworth |
 | `0x9C`–`0xA2` | `0x0F` | GainControl |
 
-Defaults used by the web UI: EQ=`0x8E`, DRC=`0x91`, Butterworth=`0x9A`.
+Defaults used by the web UI: EQ=`0x93` (**Music:Music Pre EQ** — not first type=`0x04`
+`0x8E` which is Dynamic EQ Low), DRC=`0x91`, Butterworth=`0x9A`. Live `00 F9` names
+map channel prefixes (`Music:`, `DacLR:`, `DacX:`). Stock Music Pre EQ uses
+`pointType=4`. Audible A2DP Save path writes `0x93`+`0x94`+`0x95`. Simple stock
+music tone is separate: F0 `0x20`/`0x21`/`0x22` (bass/mid/treble steps).
 
 #### EQ (`MvsEffEQ` / `parseEQ`) — 53 words
 
@@ -460,7 +465,7 @@ format RGB/GRB, main/extend/rhythm LED groups, brightness, led count, …).
    role transitions and whether `EF` reports `TwsSlavePlay`.
 4. Device-settings (`FA`) type/value map for power / presets beyond RawMessage.
 5. Confirm which EQ / DRC / Butterworth slots the stock app binds (defaults
-   `0x8E` / `0x91` / `0x9A`; auto-probe updates from `80`).
+   `0x93` Music Pre EQ / `0x91` / `0x9A`; auto-probe prefers `0x93` over first EQ).
 
 Auth Arg1 soft-CRC is done (`verifyAuthResponse` warns on nibble mismatch, connect
 continues). Prefer the 33-byte CRC body (`data[4..36]`) over the literal IL

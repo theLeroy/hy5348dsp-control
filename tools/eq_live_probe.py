@@ -6,7 +6,8 @@ Disconnect the web UI first (single central).
 Usage:
   cd tools
   .venv/bin/python eq_live_probe.py
-  .venv/bin/python eq_live_probe.py --address D8FA870B-340A-66A5-0057-2C731A4DA4EC
+  .venv/bin/python eq_live_probe.py --address <cb-uuid>
+  .venv/bin/python eq_live_probe.py --extreme   # +12 → −12 → bypass → restore
 """
 
 from __future__ import annotations
@@ -22,7 +23,12 @@ from datetime import datetime, timezone
 SERVICE = "0000ab00-0000-1000-8000-00805f9b34fb"
 WRITE = "0000ab02-0000-1000-8000-00805f9b34fb"
 NOTIFY = "0000ab03-0000-1000-8000-00805f9b34fb"
-EQ_SLOT = 0x8E
+# Music:Music Pre EQ — NOT first type=0x04 (0x8E = Dynamic EQ Low).
+EQ_SLOT = 0x93
+# Music + DacLR Pre/Out (A2DP / speaker path).
+EQ_MIRROR_SLOTS = (0x93, 0x94, 0x95)
+# Stock Music Pre EQ pointType observed live.
+EQ_POINT_TYPE = 4
 
 
 def ts() -> str:
@@ -46,10 +52,10 @@ def pack_words(words: list[int]) -> bytes:
     return b"".join(struct.pack("<H", w & 0xFFFF) for w in words)
 
 
-def build_eq_payload(*, gain_1k_db: float = 6.0) -> bytes:
+def build_eq_payload(*, gain_1k_db: float = 6.0, enable: bool = True, point_type: int = EQ_POINT_TYPE) -> bytes:
     """53 LE-u16 words: enable, pregain, pointType, ×10 bands."""
     bands_hz = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-    words: list[int] = [1, q_special(0), 0]
+    words: list[int] = [1 if enable else 0, q_special(0), point_type & 0xFFFF]
     for hz in bands_hz:
         gain = gain_1k_db if hz == 1000 else 0.0
         words.extend([1, 0, hz, int(round(1.0 * 1024)), q_special(gain)])
@@ -112,7 +118,7 @@ async def resolve(name: str, address: str | None):
     return None
 
 
-async def run(name: str, address: str | None, gain: float) -> int:
+async def run(name: str, address: str | None, gain: float, extreme: bool) -> int:
     from bleak import BleakClient
 
     target = await resolve(name, address)
@@ -144,6 +150,36 @@ async def run(name: str, address: str | None, gain: float) -> int:
             await asyncio.sleep(0.05)
         return None
 
+    async def write_eq_group(client: BleakClient, payload: bytes, label: str) -> None:
+        for slot in EQ_MIRROR_SLOTS:
+            frame = bytes([0x00, slot, 0xFF]) + payload
+            await write(client, frame, f"{label}@0x{slot:02x} len={len(frame)}")
+
+    async def ask_eq(client: BleakClient, slot: int = EQ_SLOT) -> dict | None:
+        notes.clear()
+        await write(client, bytes([0x00, slot]), f"ask-eq-0x{slot:02x}")
+        detail = await wait_op(slot, 1.5)
+        if not detail:
+            print(f"[{ts()}] EQ detail timeout @0x{slot:02x}")
+            return None
+        parsed = parse_eq_words(detail)
+        print(f"[{ts()}] EQ re-parse: {parsed}")
+        return parsed
+
+    async def expect_gain(client: BleakClient, want: float, enable: bool) -> bool:
+        parsed = await ask_eq(client)
+        if not parsed or "band_1k" not in parsed:
+            return False
+        got = parsed["band_1k"]["gain_db"]
+        if abs(got - want) > 0.1:
+            print(f"[{ts()}] FAIL: expected ~{want} dB @1k, got {got}")
+            return False
+        if bool(parsed["enable"]) != enable:
+            print(f"[{ts()}] FAIL: enable expected {enable}, got {parsed['enable']}")
+            return False
+        print(f"[{ts()}] PASS: board reports {got} dB @1k, enable={parsed['enable']}")
+        return True
+
     print(f"[{ts()}] connecting…")
     async with BleakClient(target, timeout=20.0) as client:
         print(f"[{ts()}] connected mtu={getattr(client, 'mtu_size', '?')}")
@@ -159,40 +195,47 @@ async def run(name: str, address: str | None, gain: float) -> int:
         main_rx = await wait_op(0x80, 1.5)
         print(f"[{ts()}] effect-main {'ok' if main_rx else 'timeout'}")
 
-        payload = build_eq_payload(gain_1k_db=gain)
-        frame = bytes([0x00, EQ_SLOT, 0xFF]) + payload
-        print(f"[{ts()}] EQ frame len={len(frame)} (expect ~109)")
-        notes.clear()
-        await write(client, frame, f"eq-write +{gain}dB@1k")
-        await asyncio.sleep(0.4)
+        steps: list[tuple[str, float, bool]] = (
+            [
+                ("+12dB@1k", 12.0, True),
+                ("-12dB@1k", -12.0, True),
+                ("bypass enable=0", 0.0, False),
+                ("restore flat", 0.0, True),
+            ]
+            if extreme
+            else [(f"+{gain}dB@1k", gain, True)]
+        )
 
-        notes.clear()
-        await write(client, bytes([0x00, EQ_SLOT]), f"ask-eq-0x{EQ_SLOT:02x}")
-        detail = await wait_op(EQ_SLOT, 1.5)
-        if not detail:
-            print(f"[{ts()}] EQ detail timeout — write may have been rejected / wrong char")
-            return 4
-        parsed = parse_eq_words(detail)
-        print(f"[{ts()}] EQ re-parse: {parsed}")
-        if not parsed or "band_1k" not in parsed:
-            return 5
-        got = parsed["band_1k"]["gain_db"]
-        if abs(got - gain) > 0.1:
-            print(f"[{ts()}] FAIL: expected ~{gain} dB @1k, got {got}")
-            return 6
-        if not parsed["enable"]:
-            print(f"[{ts()}] WARN: master EQ enable is OFF on device")
-        print(f"[{ts()}] PASS: board reports {got} dB @1k, enable={parsed['enable']}")
+        for label, g, en in steps:
+            payload = build_eq_payload(gain_1k_db=g, enable=en)
+            notes.clear()
+            await write_eq_group(client, payload, label)
+            await asyncio.sleep(0.4)
+            if not await expect_gain(client, g if en else 0.0, en):
+                # When bypassed, gain words may still hold prior values — accept enable=0.
+                if not en:
+                    parsed = await ask_eq(client)
+                    if parsed and not parsed.get("enable"):
+                        print(f"[{ts()}] PASS (bypass): enable=0 (gain echo ignored)")
+                        continue
+                return 6
+
+        print(f"[{ts()}] NOTE: 00 FD (EffectSaveFlash) is optional — live path needs no reboot")
         return 0
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", default="HY5348")
-    parser.add_argument("--address", default="D8FA870B-340A-66A5-0057-2C731A4DA4EC")
+    parser.add_argument("--address", default=None)
     parser.add_argument("--gain", type=float, default=6.0)
+    parser.add_argument(
+        "--extreme",
+        action="store_true",
+        help="+12 / −12 / bypass / restore round-trip on 0x8E–0x90",
+    )
     args = parser.parse_args()
-    raise SystemExit(asyncio.run(run(args.name, args.address, args.gain)))
+    raise SystemExit(asyncio.run(run(args.name, args.address, args.gain, args.extreme)))
 
 
 if __name__ == "__main__":

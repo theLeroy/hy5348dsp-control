@@ -257,38 +257,96 @@ export const HY5348_EFFECT_SLOT_TYPES: ReadonlyArray<{
   { slot: 0x8a, type: 0x19, name: 'HarmonicExciter' },
   { slot: 0x8b, type: 0x14, name: 'PhaseControl' },
   { slot: 0x8c, type: 0x67, name: 'PhaseShifter' },
-  { slot: 0x8d, type: 0x70, name: 'DynamicEQ' },
-  { slot: 0x8e, type: 0x04, name: 'EQ' },
-  { slot: 0x8f, type: 0x04, name: 'EQ' },
-  { slot: 0x90, type: 0x04, name: 'EQ' },
-  { slot: 0x91, type: 0x02, name: 'DRC' },
-  { slot: 0x92, type: 0x02, name: 'DRC' },
-  { slot: 0x93, type: 0x04, name: 'EQ' },
-  { slot: 0x94, type: 0x04, name: 'EQ' },
-  { slot: 0x95, type: 0x04, name: 'EQ' },
-  { slot: 0x96, type: 0x04, name: 'EQ' },
-  { slot: 0x97, type: 0x04, name: 'EQ' },
-  { slot: 0x98, type: 0x25, name: 'EQ_DRC' },
-  { slot: 0x99, type: 0x25, name: 'EQ_DRC' },
-  { slot: 0x9a, type: 0x6f, name: 'Butterworth' },
-  { slot: 0x9b, type: 0x6f, name: 'Butterworth' },
-  { slot: 0x9c, type: 0x0f, name: 'GainControl' },
-  { slot: 0x9d, type: 0x0f, name: 'GainControl' },
-  { slot: 0x9e, type: 0x0f, name: 'GainControl' },
-  { slot: 0x9f, type: 0x0f, name: 'GainControl' },
-  { slot: 0xa0, type: 0x0f, name: 'GainControl' },
-  { slot: 0xa1, type: 0x0f, name: 'GainControl' },
-  { slot: 0xa2, type: 0x0f, name: 'GainControl' },
+  { slot: 0x8d, type: 0x70, name: 'DacLR:Dynamic EQ' },
+  { slot: 0x8e, type: 0x04, name: 'DacLR:Dynamic EQ Low' },
+  { slot: 0x8f, type: 0x04, name: 'DacLR:Dynamic EQ High' },
+  { slot: 0x90, type: 0x04, name: 'DacLR:Dynamic EQ Watch' },
+  { slot: 0x91, type: 0x02, name: 'DacLR:Drc' },
+  { slot: 0x92, type: 0x02, name: 'DacX:Drc' },
+  { slot: 0x93, type: 0x04, name: 'Music:Music Pre EQ' },
+  { slot: 0x94, type: 0x04, name: 'DacLR:Pre EQ' },
+  { slot: 0x95, type: 0x04, name: 'DacLR:Out EQ' },
+  { slot: 0x96, type: 0x04, name: 'DacX:Pre EQ' },
+  { slot: 0x97, type: 0x04, name: 'DacX:Out EQ' },
+  { slot: 0x98, type: 0x25, name: 'DacLR:EQ Drc' },
+  { slot: 0x99, type: 0x25, name: 'DacX:EQ Drc' },
+  { slot: 0x9a, type: 0x6f, name: 'DacLR:ButterWorth EQ' },
+  { slot: 0x9b, type: 0x6f, name: 'DacX:ButterWorth EQ' },
+  { slot: 0x9c, type: 0x0f, name: 'Gain:Music Out Gain' },
+  { slot: 0x9d, type: 0x0f, name: 'Gain:DacX Out Gain' },
+  { slot: 0x9e, type: 0x0f, name: 'Gain:Key Remind Gain' },
+  { slot: 0x9f, type: 0x0f, name: 'Gain:I2s In Gain' },
+  { slot: 0xa0, type: 0x0f, name: 'Gain:Bt In Gain' },
+  { slot: 0xa1, type: 0x0f, name: 'Gain:Usb&Card In Gain' },
+  { slot: 0xa2, type: 0x0f, name: 'Gain:Spdif In Gain' },
 ]
 
-/** First slot of each primary type on this HY5348DSP build. */
+/**
+ * Primary slots on this HY5348DSP build.
+ *
+ * Live `00 F9` names (2026-12-05): first EQ-type slot `0x8E` is
+ * **DacLR:Dynamic EQ Low** — not the Bluetooth music EQ. A2DP music uses
+ * **Music:Music Pre EQ** at `0x93`. Stock Music Pre EQ also uses `pointType=4`.
+ */
 export const HY5348_DEFAULT_SLOTS = {
   dynamicEq: 0x8d,
-  eq: 0x8e,
+  /** Prefer Music Pre EQ — do not use first type=0x04 (`0x8E` Dynamic EQ). */
+  eq: 0x93,
   drc: 0x91,
   eqDrc: 0x98,
   butterworth: 0x9a,
 } as const
+
+/** Stock Music Pre EQ `pointType` observed live on HY5348DSP. */
+export const HY5348_MUSIC_EQ_POINT_TYPE = 4
+
+/**
+ * Contiguous EQ (`type=0x04`) slots that include `slot`.
+ * On HY5348: `0x8E`–`0x90` (Dynamic EQ) and `0x93`–`0x97` (Music/Dac Pre·Out).
+ * Does not include EQ_DRC.
+ */
+export function contiguousEqSlots(slot: number): number[] {
+  const bySlot = new Map(HY5348_EFFECT_SLOT_TYPES.map((e) => [e.slot, e.type]))
+  if (bySlot.get(slot) !== 0x04) return [slot & 0xff]
+
+  let start = slot
+  while (bySlot.get(start - 1) === 0x04) start -= 1
+  let end = slot
+  while (bySlot.get(end + 1) === 0x04) end += 1
+
+  const out: number[] = []
+  for (let s = start; s <= end; s += 1) out.push(s)
+  return out
+}
+
+/**
+ * Slots that affect Bluetooth / speaker music on HY5348DSP.
+ * Always includes Music Pre EQ (`0x93`); mirrors DacLR Pre/Out when present.
+ */
+export function musicAudibleEqSlots(primarySlot: number = HY5348_DEFAULT_SLOTS.eq): number[] {
+  const preferred = [0x93, 0x94, 0x95]
+  const bySlot = new Map(HY5348_EFFECT_SLOT_TYPES.map((e) => [e.slot, e.type]))
+  const fromMap = preferred.filter((s) => bySlot.get(s) === 0x04)
+  if (fromMap.length > 0) {
+    if (!fromMap.includes(primarySlot & 0xff) && bySlot.get(primarySlot & 0xff) === 0x04) {
+      return [primarySlot & 0xff, ...fromMap]
+    }
+    return fromMap
+  }
+  return contiguousEqSlots(primarySlot)
+}
+
+/** Prefer Music Pre EQ (`0x93`) over the first type=0x04 Dynamic EQ slot. */
+export function resolveMusicEqSlot(
+  slots: ReadonlyArray<{ slot: number; type: number }>,
+): number {
+  const music = slots.find((s) => s.slot === HY5348_DEFAULT_SLOTS.eq && s.type === 0x04)
+  if (music) return music.slot
+  const namedRange = slots.find((s) => s.type === 0x04 && s.slot >= 0x93 && s.slot <= 0x97)
+  if (namedRange) return namedRange.slot
+  const first = slots.find((s) => s.type === 0x04)
+  return first?.slot ?? HY5348_DEFAULT_SLOTS.eq
+}
 
 /** Effect write marker byte after the effect slot id. */
 export const EFFECT_WRITE_MARKER = 0xff

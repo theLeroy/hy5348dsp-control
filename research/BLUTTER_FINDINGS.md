@@ -53,7 +53,10 @@ Offline-recovered:
 - EQ `filterType` 0–8 labels from `eq_view.dart` (+ metaV2 `effSelection`);
   Butterworth filterType 0/1 = Low/High Pass
 - HY5348DSP slot↔type from live `00 80` notify + `handleEffectMainInfo`
-  (`slot = 0x81 + index`); first EQ=`0x8E`, DRC=`0x91`, Butterworth=`0x9A`
+  (`slot = 0x81 + index`); first EQ type=`0x8E` is **DacLR:Dynamic EQ Low**,
+  not music. A2DP music EQ is **Music:Music Pre EQ** `0x93` (names via `00 F9`).
+  DRC=`0x91`, Butterworth=`0x9A`. Stock Music Pre EQ uses `pointType=4`.
+  Simple music tone = F0 `0x20`/`0x21`/`0x22` (bass/mid/treble steps).
 
 Auth Arg1: IL CRCs 34 bytes after `sublist(3,38)`; live board Arg1 matches
 CRC-8 of 33 bytes `data[4..36]` (see `auth.ts` / `tools/assert_auth_crc.mjs`).

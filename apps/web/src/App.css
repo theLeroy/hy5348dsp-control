@@ -203,6 +203,37 @@ code {
   align-items: center;
 }
 
+.reset-all-btn {
+  color: var(--muted);
+  border-color: var(--line);
+  position: relative;
+  z-index: 1;
+}
+
+.reset-all-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--muted-dim);
+}
+
+.reset-all-btn.is-armed {
+  color: var(--ink);
+  border-color: var(--signal, #c45c26);
+  background: color-mix(in srgb, var(--signal, #c45c26) 14%, transparent);
+}
+
+.reset-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.reset-confirm-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
 .status {
   display: inline-flex;
   align-items: center;
@@ -635,6 +666,34 @@ code {
   margin: 0;
 }
 
+.music-tone-row {
+  width: 100%;
+  align-items: center;
+  gap: 1rem;
+}
+
+.music-tone-row .field-label {
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.music-tone-row label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  text-transform: capitalize;
+}
+
+.music-tone-row .tone-step {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  min-width: 1.5rem;
+  color: var(--muted);
+}
+
 .eq-view-label {
   display: flex;
   flex-direction: column;
@@ -757,6 +816,23 @@ code {
   min-width: min(100%, 18rem);
   font-family: var(--font-mono);
   font-size: 0.8rem;
+}
+
+/* Probe-filled effect addresses — not editable (unlike ModValueInput scrubbers). */
+.field-row .slot-id-readonly {
+  display: inline-block;
+  min-width: 5.5rem;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  letter-spacing: 0;
+  text-transform: none;
+  user-select: text;
+  cursor: default;
 }
 
 .role-grid + .field-row {

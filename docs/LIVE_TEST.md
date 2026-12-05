@@ -87,9 +87,16 @@ npm run dev
 
 - [ ] Set TWS master on board A
 - [ ] Set TWS slave on board B
-- [ ] EQ band gain changes audible
+- [ ] EQ: disconnect web UI, run `tools/.venv/bin/python eq_audible_probe.py` (or in UI press **EQ test tone boost**) while A2DP music plays — Music Pre EQ is slot **0x93**, not 0x8E
+- [ ] Music tone (bass/mid/treble) F0 sliders audible live
 - [ ] Crossover freq applied
 - [ ] RGB effect / brightness changes
+
+### EQ audibility notes (2026-12-05)
+
+- Root cause of “Save confirmed, no sound change”: UI wrote Dynamic EQ slots `0x8E`–`0x90`. Bluetooth music uses **`Music:Music Pre EQ` = `0x93`** (names from `00 F9`). Stock `pointType=4`.
+- Flash (`00 FD`) / reboot not required to hear — RAM write is enough.
+- Stock simple music EQ is also F0 `0x20`/`0x21`/`0x22` (bass/mid/treble steps 0–15).
 
 ## What to send back
 

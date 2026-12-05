@@ -86,6 +86,24 @@ export function buildMicVolume(volume: number): Uint8Array {
   return buildFuncControl(FuncControlType.MicVol, clamped)
 }
 
+/**
+ * Stock simple-UI music tone steps (`BpSimpleEffect` F0 0x20/0x21/0x22).
+ * Wire values are typically 0–15; center ≈ 7 (~0 dB via step − 7.5).
+ */
+export function buildMusicToneStep(
+  which: 'bass' | 'mid' | 'treble',
+  step: number,
+): Uint8Array {
+  const clamped = Math.max(0, Math.min(15, Math.round(step)))
+  const type =
+    which === 'bass'
+      ? FuncControlType.MusicBassStep
+      : which === 'mid'
+        ? FuncControlType.MusicAltoStep
+        : FuncControlType.MusicTrebStep
+  return buildFuncControl(type, clamped)
+}
+
 export function buildMute(): Uint8Array {
   return buildRawMessage(RawMessage.Mute)
 }
@@ -191,8 +209,9 @@ export function qSpecialToDouble(raw: number): number {
  * ×10: enable, filterType, filterFC_Hz, filterQ*1024, filterGainQ8special
  * ```
  *
- * BLE slot id is **not** `EffectType.EQ` (0x04). On HY5348DSP, first EQ slot is
- * `0x8E` (`HY5348_DEFAULT_SLOTS.eq`); re-query `00 80` if firmware changes.
+ * BLE slot id is **not** `EffectType.EQ` (0x04). On HY5348DSP, A2DP music uses
+ * Music Pre EQ `0x93` (`HY5348_DEFAULT_SLOTS.eq`) — not the first type=0x04
+ * slot (`0x8E` = Dynamic EQ Low). Stock `pointType` is 4.
  */
 export function buildEqPayload(options: {
   bands: ReadonlyArray<EqBand>
@@ -463,6 +482,7 @@ export function buildAskDeviceSettings(): Uint8Array {
   return frameTx00OpcodePayload(Opcode.DeviceSettings)
 }
 
+/** Persist current effect params to flash (`00 FD`). Not required for live audition. */
 export function buildEffectSaveFlash(): Uint8Array {
   return frameTx00OpcodePayload(Opcode.EffectSaveFlash)
 }
