@@ -1,0 +1,11 @@
+{
+  "name": "hy5348dsp-control",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Mac BLE control client for HNYATX HY5348DSP (MV Silicon BP1048)",
+  "scripts": {
+    "dev": "npm --prefix apps/web run dev",
+    "build": "npm --prefix apps/web run build",
+    "probe": "tools/.venv/bin/python tools/gatt_probe.py --name HY5348"
+  }
+}

@@ -1,0 +1,35 @@
+-- Configuring done (0.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /work/blutter/build/blutter_dartvm3.11.5_android_arm64
+[1/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/cmake_pch.hxx.gch
+[2/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartStub.cpp.o
+[3/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/Disassembler.cpp.o
+[4/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/Disassembler_arm64.cpp.o
+[5/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartLoader.cpp.o
+[6/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartThreadInfo.cpp.o
+[7/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/ElfHelper.cpp.o
+[8/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartTypes.cpp.o
+[9/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/Util.cpp.o
+[10/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartField.cpp.o
+[11/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartLibrary.cpp.o
+[12/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/CodeAnalyzer.cpp.o
+[13/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartFunction.cpp.o
+[14/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartClass.cpp.o
+[15/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/VarValue.cpp.o
+[16/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/FridaWriter.cpp.o
+[17/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/il.cpp.o
+[18/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartDumper.cpp.o
+[19/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/main.cpp.o
+[20/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/DartApp.cpp.o
+[21/22] Building CXX object CMakeFiles/blutter_dartvm3.11.5_android_arm64.dir/src/CodeAnalyzer_arm64.cpp.o
+[22/22] Linking CXX executable blutter_dartvm3.11.5_android_arm64
+-- Install configuration: "Release"
+-- Installing: /work/blutter/bin/blutter_dartvm3.11.5_android_arm64
+libapp is loaded at 0xffffa0600000
+Dart heap at 0xfffe00000000
+Analyzing the application
+Dumping Object Pool
+Generating application assemblies
+Generating Frida script
+Dart version: 3.11.5, Snapshot: 78da37fed6bf1489361a312568249f3f, Target: android arm64
+flags: product no-code_comments no-dwarf_stack_traces_mode dedup_instructions no-asan no-msan no-tsan no-shared_data arm64 android compressed-pointers

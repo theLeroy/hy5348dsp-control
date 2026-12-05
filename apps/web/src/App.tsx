@@ -1,0 +1,840 @@
+import { useCallback, useMemo, useState } from 'react'
+import { Hy5348BleSession } from './ble/webBluetooth'
+import {
+  buildAskEffectDetail,
+  buildAskEffectMainInfo,
+  buildAskFirmwareAppMode,
+  buildAskRgbConfig,
+  buildAskSystemControlAll,
+  buildAppMode,
+  buildButterworthPayload,
+  buildDrcPayload,
+  buildEffectWrite,
+  buildEqPayload,
+  buildMusicVolume,
+  buildMute,
+  buildRgbPayload,
+  buildRgbSaveFlash,
+  buildTwsCommand,
+  buildTwsPairing,
+  buildTwsSlaveModeMessage,
+  EFFECT_TYPE_HINTS,
+} from './protocol/commands'
+import { AppMode, HY5348_DEFAULT_SLOTS, Opcode } from './protocol/opcodes'
+import {
+  BUTTERWORTH_FILTER_TYPE_LABELS,
+  DEFAULT_EQ_BANDS,
+  DEFAULT_RGB,
+  EQ_FILTER_TYPE_LABELS,
+  RGB_EFFECT_MODES,
+  type ConnectionPhase,
+  type DeviceSnapshot,
+  type EqBand,
+  type GattMap,
+  type ProtocolLogEntry,
+  type TwsRole,
+} from './protocol/types'
+import './App.css'
+
+function nowId(): string {
+  return `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+}
+
+const initialDevice: DeviceSnapshot = {
+  name: 'HY5348DSP',
+  twsRole: 'unknown',
+  twsNetworking: false,
+  musicVolume: 50,
+  eqBands: DEFAULT_EQ_BANDS,
+  eqPregainDb: 0,
+  eqPointType: 0,
+  crossover: {
+    filter: 'butterworth',
+    cutFreqHz: 100,
+    filterOrder: 2,
+    filterType: 0,
+    freq1Hz: 80,
+    freq2Hz: 120,
+  },
+  rgb: DEFAULT_RGB,
+}
+
+type TabId = 'tws' | 'eq' | 'xover' | 'rgb' | 'log'
+
+export default function App() {
+  const [phase, setPhase] = useState<ConnectionPhase>('idle')
+  const [error, setError] = useState<string | null>(null)
+  const [gattMap, setGattMap] = useState<GattMap | null>(null)
+  const [device, setDevice] = useState<DeviceSnapshot>(initialDevice)
+  const [logs, setLogs] = useState<ProtocolLogEntry[]>([])
+  const [tab, setTab] = useState<TabId>('tws')
+  const [extraServices, setExtraServices] = useState(
+    '0000ab00-0000-1000-8000-00805f9b34fb,0000bb00-0000-1000-8000-00805f9b34fb',
+  )
+  const [firmwareLabel, setFirmwareLabel] = useState<string | null>(null)
+  const [customHex, setCustomHex] = useState('00 f0 fd 7e 7f')
+  const [session, setSession] = useState<Hy5348BleSession | null>(null)
+  const [authLabel, setAuthLabel] = useState<string | null>(null)
+  const [eqSlot, setEqSlot] = useState(HY5348_DEFAULT_SLOTS.eq)
+  const [drcSlot, setDrcSlot] = useState(HY5348_DEFAULT_SLOTS.drc)
+  const [butterSlot, setButterSlot] = useState(HY5348_DEFAULT_SLOTS.butterworth)
+
+  const pushLog = useCallback((entry: Omit<ProtocolLogEntry, 'id' | 'at'> & { id?: string }) => {
+    setLogs((prev) =>
+      [
+        {
+          id: entry.id ?? nowId(),
+          at: new Date().toISOString(),
+          direction: entry.direction,
+          label: entry.label,
+          hex: entry.hex,
+        },
+        ...prev,
+      ].slice(0, 200),
+    )
+  }, [])
+
+  const statusLabel = useMemo(() => {
+    switch (phase) {
+      case 'ready':
+        return 'Connected'
+      case 'discovering':
+        return 'Discovering GATT'
+      case 'requesting':
+        return 'Waiting for device chooser'
+      case 'authenticating':
+        return 'Authenticating'
+      case 'error':
+        return 'Error'
+      default:
+        return 'Idle'
+    }
+  }, [phase])
+
+  const connect = async () => {
+    setError(null)
+    setPhase('requesting')
+
+    const next = new Hy5348BleSession({
+      onLog: pushLog,
+      onNotify: () => {
+        // Auth / command parsers handled via session.waitForNotify + UI log.
+      },
+      onDeviceInfo: (info) => {
+        const label = [info.buildDate, info.buildTime, info.firmwareTag].filter(Boolean).join(' · ')
+        setFirmwareLabel(label || null)
+        setDevice((d) => ({ ...d, name: 'HY5348DSP' }))
+      },
+      onDisconnected: () => {
+        setPhase('idle')
+        setGattMap(null)
+        setSession(null)
+        setFirmwareLabel(null)
+        setAuthLabel(null)
+        pushLog({ direction: 'info', label: 'Disconnected' })
+      },
+    })
+
+    try {
+      setPhase('discovering')
+      const extras = extraServices
+        .split(/[\s,]+/)
+        .map((value) => value.trim())
+        .filter(Boolean)
+      const map = await next.connect(undefined, extras)
+      setGattMap(map)
+      setSession(next)
+      setPhase('authenticating')
+
+      const verified = await next.authenticate()
+      if (verified.status === 'failed') {
+        throw new Error(verified.reason ?? 'Auth verification failed')
+      }
+      if (verified.status === 'success') {
+        setAuthLabel(
+          `id=${verified.deviceId} ts=${verified.timestamp}${
+            verified.reason ? ` (${verified.reason})` : ''
+          }`,
+        )
+        // Post-auth probes used by the vendor app after handshake.
+        for (const frame of [
+          ...buildAskSystemControlAll().slice(0, 1),
+          buildAskEffectMainInfo(),
+          buildAskRgbConfig(),
+        ]) {
+          await next.write(frame, `post-auth probe 0x${frame[1]!.toString(16)}`)
+        }
+      } else {
+        setAuthLabel('notSupported / timeout')
+      }
+
+      setPhase('ready')
+      setDevice((d) => ({ ...d, name: 'HY5348DSP' }))
+      pushLog({ direction: 'info', label: 'Session ready' })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setPhase('error')
+      pushLog({ direction: 'error', label: message })
+      await next.disconnect()
+      setSession(null)
+    }
+  }
+
+  const disconnect = async () => {
+    await session?.disconnect()
+    setSession(null)
+    setGattMap(null)
+    setPhase('idle')
+  }
+
+  const writeFrame = async (bytes: Uint8Array, label: string) => {
+    if (!session) {
+      setError('Connect over BLE first')
+      return
+    }
+    try {
+      await session.write(bytes, label)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }
+
+  const updateBand = (index: number, patch: Partial<EqBand>) => {
+    setDevice((prev) => ({
+      ...prev,
+      eqBands: prev.eqBands.map((band) => (band.index === index ? { ...band, ...patch } : band)),
+    }))
+  }
+
+  const setTwsRole = async (role: Exclude<TwsRole, 'unknown'>) => {
+    setDevice((d) => ({ ...d, twsRole: role, twsNetworking: role !== 'standalone' }))
+    await writeFrame(buildTwsCommand(role), `tws-${role}`)
+  }
+
+  return (
+    <div className="shell">
+      <div className="atmosphere" aria-hidden />
+      <header className="hero">
+        <p className="eyebrow">HNYATX · MV Silicon BP1048</p>
+        <h1>HY5348DSP</h1>
+        <p className="lede">
+          Mac control surface for TWS, volume, EQ, crossover, and RGB — post-auth frames match the
+          Android `addRequest` path (`00 | opcode | payload`).
+        </p>
+        <div className="hero-actions">
+          {phase === 'ready' ? (
+            <button type="button" className="btn ghost" onClick={() => void disconnect()}>
+              Disconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void connect()}
+              disabled={phase === 'requesting' || phase === 'discovering' || phase === 'authenticating'}
+            >
+              Connect via Bluetooth
+            </button>
+          )}
+          <span className={`status status-${phase}`}>{statusLabel}</span>
+        </div>
+        {error ? <p className="error">{error}</p> : null}
+        {firmwareLabel ? <p className="gatt">Firmware {firmwareLabel}</p> : null}
+        {authLabel ? <p className="gatt">Auth {authLabel}</p> : null}
+        {gattMap ? (
+          <p className="gatt">
+            service <code>{gattMap.serviceUuid}</code> · write <code>{gattMap.writeUuid}</code>
+            {gattMap.notifyUuid ? (
+              <>
+                {' '}
+                · notify <code>{gattMap.notifyUuid}</code>
+              </>
+            ) : null}
+          </p>
+        ) : (
+          <p className="hint">
+            Use Chrome or Edge. If the chooser is empty, disconnect classic audio for HY5348DSP in
+            macOS Bluetooth settings first. Paste probed service UUIDs below if discovery is sparse.
+          </p>
+        )}
+        <label className="extra-services">
+          Extra services (from gatt_probe)
+          <input
+            type="text"
+            placeholder="0000fff0-0000-1000-8000-00805f9b34fb"
+            value={extraServices}
+            onChange={(e) => setExtraServices(e.target.value)}
+            disabled={phase === 'ready'}
+          />
+        </label>
+      </header>
+
+      <nav className="tabs" aria-label="Control sections">
+        {(
+          [
+            ['tws', 'TWS'],
+            ['eq', 'EQ'],
+            ['xover', 'Crossover'],
+            ['rgb', 'RGB'],
+            ['log', 'Protocol'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={tab === id ? 'tab active' : 'tab'}
+            onClick={() => setTab(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <main className="panel">
+        {tab === 'tws' ? (
+          <section>
+            <h2>True Wireless Stereo</h2>
+            <p className="section-copy">
+              Networking = <code>00 F0 FD 7E 7F</code> (MSG_BT_TWS_PAIRING). Slave play = AppMode{' '}
+              <code>0x14</code> via <code>00 F0 11 14 00</code>. No TWS-master AppMode exists —
+              master stays on BT music (<code>0x06</code>) + pairing.
+            </p>
+            <div className="role-grid">
+              {(['master', 'slave', 'standalone'] as const).map((role) => (
+                <button
+                  key={role}
+                  type="button"
+                  className={device.twsRole === role ? 'role active' : 'role'}
+                  onClick={() => void setTwsRole(role)}
+                >
+                  <span>{role}</span>
+                  <small>
+                    {role === 'master'
+                      ? 'TWS pairing msg'
+                      : role === 'slave'
+                        ? 'AppMode TwsSlavePlay'
+                        : 'AppMode BtAudioPlay'}
+                  </small>
+                </button>
+              ))}
+            </div>
+            <div className="field-row" style={{ marginTop: '1rem' }}>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void writeFrame(buildTwsPairing(), 'tws-pairing')}
+              >
+                TWS pairing
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildTwsSlaveModeMessage(), 'tws-slave-mode-msg')}
+              >
+                MSG slave mode
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskFirmwareAppMode(), 'ask-app-mode')}
+              >
+                Ask APP_MODE
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAppMode(AppMode.BtAudioPlay), 'app-mode-bt')}
+              >
+                AppMode BT
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildMute(), 'mute')}
+              >
+                Mute
+              </button>
+              <label>
+                Music vol
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={device.musicVolume}
+                  onChange={(e) =>
+                    setDevice((d) => ({ ...d, musicVolume: Number(e.target.value) }))
+                  }
+                  onMouseUp={(e) => {
+                    const value = Number((e.target as HTMLInputElement).value)
+                    void writeFrame(buildMusicVolume(value), `music-vol-${value}`)
+                  }}
+                  onTouchEnd={(e) => {
+                    const value = Number((e.target as HTMLInputElement).value)
+                    void writeFrame(buildMusicVolume(value), `music-vol-${value}`)
+                  }}
+                />
+              </label>
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'eq' ? (
+          <section>
+            <h2>Equalizer</h2>
+            <p className="section-copy">
+              Full 10-band EQ blob from <code>parseEQ</code> / encode: 53× LE-u16 after{' '}
+              <code>FF</code>. Wire type <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>; HY5348
+              default slot <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code> (also{' '}
+              <code>0x8f–0x90</code>, <code>0x93–0x97</code>).
+            </p>
+            <div className="field-row">
+              <label>
+                EQ slot
+                <input
+                  type="number"
+                  min={0x81}
+                  max={0xfb}
+                  value={eqSlot}
+                  onChange={(e) => setEqSlot(Number(e.target.value))}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskEffectMainInfo(), 'ask-effect-main')}
+              >
+                Ask effect main
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskEffectDetail(eqSlot), `ask-effect-${eqSlot}`)}
+              >
+                Ask detail
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() =>
+                  void writeFrame(
+                    buildEffectWrite(
+                      eqSlot,
+                      buildEqPayload({
+                        bands: device.eqBands,
+                        pregainDb: device.eqPregainDb,
+                        pointType: device.eqPointType,
+                      }),
+                    ),
+                    'eq-full',
+                  )
+                }
+              >
+                Apply full EQ
+              </button>
+            </div>
+            <div className="eq-grid">
+              {device.eqBands.map((band) => (
+                <label key={band.index} className="eq-band">
+                  <span>{band.frequencyHz} Hz</span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={0.5}
+                    value={band.gainDb}
+                    onChange={(e) => updateBand(band.index, { gainDb: Number(e.target.value) })}
+                  />
+                  <em>{band.gainDb.toFixed(1)} dB</em>
+                  <select
+                    value={band.filterType}
+                    onChange={(e) =>
+                      updateBand(band.index, { filterType: Number(e.target.value) })
+                    }
+                    aria-label={`Filter type ${band.frequencyHz} Hz`}
+                  >
+                    {EQ_FILTER_TYPE_LABELS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'xover' ? (
+          <section>
+            <h2>Crossover / DRC</h2>
+            <p className="section-copy">
+              Butterworth = 4× u16 (<code>enable, filterType, order, cutFreq</code>), type{' '}
+              <code>0x{EFFECT_TYPE_HINTS.butterworth.toString(16)}</code>, default slot{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. DRC crossoverFreq1/2
+              sit inside the 27-word DRC blob (type{' '}
+              <code>0x{EFFECT_TYPE_HINTS.drc.toString(16)}</code>, slot{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code>).
+            </p>
+            <div className="field-row">
+              <label>
+                DRC slot
+                <input
+                  type="number"
+                  min={0x81}
+                  max={0xfb}
+                  value={drcSlot}
+                  onChange={(e) => setDrcSlot(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Butterworth slot
+                <input
+                  type="number"
+                  min={0x81}
+                  max={0xfb}
+                  value={butterSlot}
+                  onChange={(e) => setButterSlot(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Butterworth type
+                <select
+                  value={device.crossover.filterType}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      crossover: { ...d.crossover, filterType: Number(e.target.value) },
+                    }))
+                  }
+                >
+                  {BUTTERWORTH_FILTER_TYPE_LABELS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="field-row">
+              <label>
+                DRC Freq 1
+                <input
+                  type="number"
+                  value={device.crossover.freq1Hz}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      crossover: { ...d.crossover, freq1Hz: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                DRC Freq 2
+                <input
+                  type="number"
+                  value={device.crossover.freq2Hz}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      crossover: { ...d.crossover, freq2Hz: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() =>
+                  void writeFrame(
+                    buildEffectWrite(
+                      drcSlot,
+                      buildDrcPayload({
+                        crossoverFreq1Hz: device.crossover.freq1Hz,
+                        crossoverFreq2Hz: device.crossover.freq2Hz,
+                      }),
+                    ),
+                    'drc-crossover',
+                  )
+                }
+              >
+                Apply DRC blob
+              </button>
+            </div>
+            <div className="field-row">
+              <label>
+                Butterworth cut
+                <input
+                  type="number"
+                  value={device.crossover.cutFreqHz}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      crossover: { ...d.crossover, cutFreqHz: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Order
+                <input
+                  type="number"
+                  value={device.crossover.filterOrder}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      crossover: { ...d.crossover, filterOrder: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() =>
+                  void writeFrame(
+                    buildEffectWrite(
+                      butterSlot,
+                      buildButterworthPayload({
+                        cutFreqHz: device.crossover.cutFreqHz,
+                        filterOrder: device.crossover.filterOrder,
+                        filterType: device.crossover.filterType,
+                      }),
+                    ),
+                    'butterworth',
+                  )
+                }
+              >
+                Apply Butterworth
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'rgb' ? (
+          <section>
+            <h2>RGB / WS2812</h2>
+            <p className="section-copy">
+              Full <code>MvsRgbConfig.toBytes</code> (104-byte body): enables, lights, ledCount,
+              hw modes, 26 main RGB colors, maxEnergy, fx, rhythm flags, 3 extend colors, colorNum,
+              speed. TX <code>00 F5</code> + body; save <code>00 F4</code>.
+            </p>
+            <div className="field-row">
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={device.rgb.mainEnabled}
+                  onChange={(e) =>
+                    setDevice((d) => ({ ...d, rgb: { ...d.rgb, mainEnabled: e.target.checked } }))
+                  }
+                />
+                Main LED
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={device.rgb.extendEnabled}
+                  onChange={(e) =>
+                    setDevice((d) => ({ ...d, rgb: { ...d.rgb, extendEnabled: e.target.checked } }))
+                  }
+                />
+                Extend
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={device.rgb.rhythmEnabled}
+                  onChange={(e) =>
+                    setDevice((d) => ({ ...d, rgb: { ...d.rgb, rhythmEnabled: e.target.checked } }))
+                  }
+                />
+                Rhythm
+              </label>
+            </div>
+            <div className="field-row">
+              <label>
+                Brightness
+                <input
+                  type="range"
+                  min={0}
+                  max={255}
+                  value={device.rgb.brightness}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      rgb: { ...d.rgb, brightness: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                LED count
+                <input
+                  type="number"
+                  min={1}
+                  max={255}
+                  value={device.rgb.ledCount}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      rgb: { ...d.rgb, ledCount: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Speed
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={device.rgb.speed}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      rgb: { ...d.rgb, speed: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Main HW mode
+                <input
+                  type="number"
+                  min={0}
+                  max={255}
+                  value={device.rgb.mainHardwareMode}
+                  onChange={(e) =>
+                    setDevice((d) => ({
+                      ...d,
+                      rgb: { ...d.rgb, mainHardwareMode: Number(e.target.value) },
+                    }))
+                  }
+                />
+              </label>
+              <label>
+                Effect
+                <select
+                  value={device.rgb.effectMode}
+                  onChange={(e) =>
+                    setDevice((d) => ({ ...d, rgb: { ...d.rgb, effectMode: e.target.value } }))
+                  }
+                >
+                  {RGB_EFFECT_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
+              >
+                Ask RGB
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void writeFrame(buildRgbPayload(device.rgb), 'rgb-config')}
+              >
+                Apply RGB
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildRgbSaveFlash(), 'rgb-save')}
+              >
+                Save flash
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        {tab === 'log' ? (
+          <section>
+            <h2>Protocol log</h2>
+            <p className="section-copy">
+              Post-auth TX is plaintext <code>00 | opcode | payload</code> (no AES). Auth keeps{' '}
+              <code>00 EC len … 16</code>.
+            </p>
+            <div className="field-row">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  for (const frame of buildAskSystemControlAll()) {
+                    void writeFrame(frame, `sys-${frame[1]}`)
+                  }
+                }}
+              >
+                Ask all system control
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() =>
+                  void writeFrame(
+                    Uint8Array.of(0x00, Opcode.DeviceResource),
+                    'device-resource',
+                  )
+                }
+              >
+                Ask device resource
+              </button>
+            </div>
+            <div className="field-row">
+              <label>
+                Custom hex frame
+                <input
+                  type="text"
+                  value={customHex}
+                  onChange={(e) => setCustomHex(e.target.value)}
+                  style={{ minWidth: '18rem' }}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const bytes = Uint8Array.from(
+                    customHex
+                      .trim()
+                      .split(/[\s,]+/)
+                      .filter(Boolean)
+                      .map((part) => Number.parseInt(part, 16)),
+                  )
+                  if (bytes.some((b) => Number.isNaN(b))) {
+                    setError('Invalid hex in custom frame')
+                    return
+                  }
+                  void session?.write(bytes, 'custom-hex')
+                }}
+              >
+                Send raw
+              </button>
+            </div>
+            <ul className="log">
+              {logs.map((entry) => (
+                <li key={entry.id} className={`log-${entry.direction}`}>
+                  <time>{entry.at.slice(11, 19)}</time>
+                  <strong>{entry.direction}</strong>
+                  <span>{entry.label}</span>
+                  {entry.hex ? <code>{entry.hex}</code> : null}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </main>
+
+      <footer className="footer">
+        <span>Open-source control client · opcodes from blutter ASM</span>
+      </footer>
+    </div>
+  )
+}

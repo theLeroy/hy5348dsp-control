@@ -1,0 +1,19 @@
+# Dependencies / build
+apps/web/node_modules/
+apps/web/dist/
+tools/.venv/
+**/__pycache__/
+*.pyc
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+
+# Captures & large binaries (keep analysis JSON)
+research/apk/*.apk
+tools/gatt_dump_*.json
+
+# Secrets / local
+.env
+.env.*

@@ -1,0 +1,11 @@
+Traceback (most recent call last):
+  File "/work/blutter/extract_dart_info.py", line 133, in <module>
+    print(extract_dart_info(libapp_file, libflutter_file))
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/work/blutter/extract_dart_info.py", line 105, in extract_dart_info
+    snapshot_hash, flags = extract_snapshot_hash_flags(libapp_file)
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/work/blutter/extract_dart_info.py", line 16, in extract_snapshot_hash_flags
+    with open(libapp_file, 'rb') as f:
+         ^^^^^^^^^^^^^^^^^^^^^^^
+NotADirectoryError: [Errno 20] Not a directory: '/work/arm64-v8a/libflutter.so/libapp.so'
