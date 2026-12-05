@@ -1,0 +1,151 @@
+/* Ableton Dark crossover plot — matches EQ chrome tokens. */
+
+.xo-viz {
+  --xo-plot: var(--bg-plot, #12151a);
+  --xo-curve: var(--signal, #40c4d4);
+  --xo-handle: var(--accent, #ff9a3c);
+  --xo-handle-ink: var(--accent-ink, #1a1208);
+  --xo-line: var(--line, #181c22);
+  --xo-muted: var(--muted, #6e7278);
+
+  margin: 0.55rem 0 0.75rem;
+}
+
+.xo-viz-graph-wrap {
+  min-width: 0;
+  border-radius: var(--radius, 2px);
+  overflow: hidden;
+  border: 1px solid var(--xo-line);
+  background: var(--xo-plot);
+}
+
+.xo-viz-graph {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 640 / 200;
+  touch-action: none;
+}
+
+.xo-viz-plot {
+  fill: var(--xo-plot);
+}
+
+.xo-viz-grid-h,
+.xo-viz-grid-v {
+  stroke: var(--muted-dim, #4a4e54);
+  stroke-opacity: 0.45;
+  stroke-width: 1;
+}
+
+.xo-viz-axis {
+  fill: var(--muted, #6e7278);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
+.xo-viz-curve {
+  stroke: var(--xo-curve);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.xo-viz-curve-soft {
+  stroke: color-mix(in srgb, var(--xo-curve) 38%, transparent);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-dasharray: 4 5;
+  pointer-events: none;
+}
+
+.xo-viz-cut-line {
+  stroke: color-mix(in srgb, var(--xo-handle) 55%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+  pointer-events: none;
+}
+
+.xo-viz-marker-line {
+  stroke: color-mix(in srgb, var(--xo-muted) 70%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 2 5;
+  pointer-events: none;
+}
+
+.xo-viz-handle circle {
+  fill: var(--xo-handle);
+  stroke: #1a1208;
+  stroke-width: 1;
+}
+
+.xo-viz-handle text {
+  fill: var(--xo-handle-ink);
+  font-size: 9px;
+  font-weight: 600;
+  font-family: var(--font-ui);
+  pointer-events: none;
+  user-select: none;
+}
+
+.xo-viz-handle-drc circle {
+  fill: color-mix(in srgb, var(--xo-handle) 72%, #8a8a8a);
+}
+
+.xo-viz-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 1rem;
+  margin: 0.4rem 0 0;
+  font-size: 0.68rem;
+  color: var(--xo-muted);
+  font-family: var(--font-mono);
+}
+
+.xo-viz-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.xo-viz-legend-item::before {
+  content: '';
+  width: 0.85rem;
+  height: 2px;
+  border-radius: 1px;
+  background: currentColor;
+}
+
+.xo-viz-legend-primary {
+  color: var(--xo-curve);
+}
+
+.xo-viz-legend-soft {
+  color: color-mix(in srgb, var(--xo-curve) 50%, transparent);
+}
+
+.xo-viz-legend-soft::before {
+  background: transparent;
+  border-top: 2px dashed color-mix(in srgb, var(--xo-curve) 50%, transparent);
+  height: 0;
+}
+
+.xo-viz-legend-drc {
+  color: var(--xo-handle);
+}
+
+.xo-viz-legend-drc::before {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--xo-handle);
+}
+
+.xo-viz-legend-hint {
+  flex: 1 1 100%;
+  color: var(--muted-dim, #4a4e54);
+  font-size: 0.62rem;
+  font-family: var(--font-ui);
+}

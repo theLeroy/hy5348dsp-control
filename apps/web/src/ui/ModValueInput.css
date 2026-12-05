@@ -1,0 +1,118 @@
+/* Ableton Live dark modulation-cell number input. */
+
+.mod-value-input {
+  --mvi-bg: #1e2126;
+  --mvi-track: #0e1014;
+  --mvi-pip: var(--signal, #40c4d4);
+  --mvi-text: var(--signal, #40c4d4);
+  --mvi-muted: var(--muted, #6e7278);
+
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  min-width: 3.25rem;
+  width: 100%;
+  padding: 0.28rem 0.35rem 0.22rem;
+  border: 0;
+  border-radius: 0;
+  background: var(--mvi-bg);
+  color: var(--mvi-text);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.78rem;
+  line-height: 1.15;
+  text-align: center;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  box-shadow: none;
+}
+
+.mod-value-input:focus-visible {
+  outline: 1px solid var(--signal, #40c4d4);
+  outline-offset: 1px;
+}
+
+.mod-value-input.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mod-value-input.is-editing {
+  cursor: text;
+}
+
+.mod-value-input.is-dragging {
+  cursor: ns-resize;
+}
+
+.mod-value-input__readout {
+  display: block;
+  min-height: 1.1em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mvi-text);
+  pointer-events: none;
+}
+
+.mod-value-input__suffix {
+  color: var(--mvi-muted);
+  font-size: 0.72em;
+  margin-left: 0.15em;
+}
+
+.mod-value-input__edit {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--mvi-text);
+  font: inherit;
+  text-align: center;
+  outline: none;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.mod-value-input__edit::-webkit-outer-spin-button,
+.mod-value-input__edit::-webkit-inner-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+.mod-value-input__track {
+  position: relative;
+  height: 3px;
+  margin: 0 1px;
+  background: var(--mvi-track);
+  pointer-events: none;
+}
+
+.mod-value-input__pip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 6px;
+  height: 3px;
+  background: var(--mvi-pip);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* Sit cleanly inside labeled field rows / EQ chrome. */
+.field-row .mod-value-input {
+  min-width: 5.5rem;
+  padding-top: 0.35rem;
+  padding-bottom: 0.28rem;
+}
+
+.eq-classic-pregain .mod-value-input,
+.eq-eight-pregain .mod-value-input {
+  width: 4.75rem;
+  min-width: 0;
+}

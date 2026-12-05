@@ -1,0 +1,207 @@
+/* LED strip preview — Ableton Live 12 Dark flat chrome */
+
+.rgb-preview {
+  margin: 0 0 1rem;
+  padding: 0.7rem 0.75rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+}
+
+.rgb-preview-chrome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.rgb-preview-title {
+  margin: 0;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.rgb-preview-hint {
+  margin: 0;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--signal);
+}
+
+.rgb-preview-row + .rgb-preview-row {
+  margin-top: 0.7rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line-soft);
+}
+
+.rgb-preview-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  margin-bottom: 0.4rem;
+}
+
+.rgb-preview-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+
+.rgb-preview-meta {
+  font-size: 0.68rem;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.rgb-preview-row.is-off .rgb-preview-label,
+.rgb-preview-row.is-off .rgb-preview-meta {
+  opacity: 0.55;
+}
+
+.rgb-preview-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+  align-items: center;
+  min-height: 1.1rem;
+  padding: 0.45rem 0.5rem;
+  border-radius: var(--radius);
+  background: var(--bg-0);
+  border: 1px solid var(--line-strong);
+}
+
+.rgb-led {
+  --led-color: transparent;
+  --led-i: 0;
+  --led-dur: 1000ms;
+  width: 0.72rem;
+  height: 0.72rem;
+  border-radius: 50%;
+  background: var(--bg-1);
+  border: 1px solid var(--line-strong);
+  flex: 0 0 auto;
+}
+
+.rgb-led.is-lit {
+  background: var(--led-color);
+  border-color: color-mix(in srgb, var(--led-color) 35%, #000);
+  /* Functional LED glow — not UI chrome */
+  box-shadow:
+    0 0 4px color-mix(in srgb, var(--led-color) 55%, transparent),
+    0 0 10px color-mix(in srgb, var(--led-color) 22%, transparent);
+}
+
+/* Tasteful motion — opacity/brightness only, no strobing extremes */
+
+@media (prefers-reduced-motion: no-preference) {
+  .rgb-led.motion-blink {
+    animation: rgb-led-blink var(--led-dur) ease-in-out infinite;
+  }
+
+  .rgb-led.motion-breath {
+    animation: rgb-led-breath var(--led-dur) ease-in-out infinite;
+  }
+
+  .rgb-led.motion-chase {
+    animation: rgb-led-chase var(--led-dur) ease-in-out infinite;
+    animation-delay: calc(var(--led-i) * (var(--led-dur) / 24));
+  }
+
+  .rgb-led.motion-flicker {
+    animation: rgb-led-flicker calc(var(--led-dur) * 0.35) ease-in-out infinite;
+    animation-delay: calc(var(--led-i) * 37ms);
+  }
+
+  .rgb-led.motion-cycle {
+    animation: rgb-led-cycle calc(var(--led-dur) * 1.4) linear infinite;
+    animation-delay: calc(var(--led-i) * -40ms);
+  }
+}
+
+@keyframes rgb-led-blink {
+  0%,
+  45% {
+    opacity: 1;
+    filter: brightness(1);
+  }
+  55%,
+  100% {
+    opacity: 0.22;
+    filter: brightness(0.45);
+  }
+}
+
+@keyframes rgb-led-breath {
+  0%,
+  100% {
+    opacity: 0.35;
+    filter: brightness(0.55);
+  }
+  50% {
+    opacity: 1;
+    filter: brightness(1.05);
+  }
+}
+
+@keyframes rgb-led-chase {
+  0%,
+  100% {
+    opacity: 0.28;
+    filter: brightness(0.5);
+  }
+  40%,
+  55% {
+    opacity: 1;
+    filter: brightness(1.12);
+  }
+}
+
+@keyframes rgb-led-flicker {
+  0%,
+  100% {
+    opacity: 0.7;
+    filter: brightness(0.85);
+  }
+  30% {
+    opacity: 1;
+    filter: brightness(1.1);
+  }
+  55% {
+    opacity: 0.55;
+    filter: brightness(0.7);
+  }
+  80% {
+    opacity: 0.9;
+    filter: brightness(1);
+  }
+}
+
+@keyframes rgb-led-cycle {
+  0% {
+    filter: hue-rotate(0deg) brightness(1);
+  }
+  100% {
+    filter: hue-rotate(360deg) brightness(1);
+  }
+}
+
+@media (max-width: 520px) {
+  .rgb-led {
+    width: 0.58rem;
+    height: 0.58rem;
+  }
+
+  .rgb-preview-strip {
+    gap: 0.2rem;
+    padding: 0.35rem 0.4rem;
+  }
+}

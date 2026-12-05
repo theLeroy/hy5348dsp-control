@@ -145,6 +145,8 @@ export interface DeviceSnapshot {
   twsNetworking: boolean
   musicVolume: number
   eqBands: EqBand[]
+  /** Master EQ enable (`MvsEffEQ.enable`). */
+  eqEnable: boolean
   eqPregainDb: number
   eqPointType: number
   crossover: CrossoverState

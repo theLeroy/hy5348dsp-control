@@ -195,22 +195,26 @@ export function qSpecialToDouble(raw: number): number {
  * `0x8E` (`HY5348_DEFAULT_SLOTS.eq`); re-query `00 80` if firmware changes.
  */
 export function buildEqPayload(options: {
-  bands: EqBand[]
+  bands: ReadonlyArray<EqBand>
   pregainDb?: number
   pointType?: number
   enable?: boolean
 }): Uint8Array {
-  const bands = options.bands.slice(0, 10)
-  while (bands.length < 10) {
-    bands.push({
-      index: bands.length,
-      frequencyHz: 1000,
-      gainDb: 0,
-      q: 1,
-      enabled: false,
-      filterType: 0,
-    })
-  }
+  const padded: EqBand[] = options.bands.slice(0, 10).map((band) => ({ ...band }))
+  const paddedBands: EqBand[] =
+    padded.length >= 10
+      ? padded
+      : [
+          ...padded,
+          ...Array.from({ length: 10 - padded.length }, (_, i) => ({
+            index: padded.length + i,
+            frequencyHz: 1000,
+            gainDb: 0,
+            q: 1,
+            enabled: false,
+            filterType: 0,
+          })),
+        ]
 
   const words: number[] = [
     boolByte(options.enable ?? true),
@@ -218,7 +222,7 @@ export function buildEqPayload(options: {
     (options.pointType ?? 0) & 0xffff,
   ]
 
-  for (const band of bands) {
+  for (const band of paddedBands) {
     words.push(
       boolByte(band.enabled),
       band.filterType & 0xffff,

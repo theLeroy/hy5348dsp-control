@@ -54,6 +54,7 @@ export function applyProfileToDevice(
     ...prev,
     musicVolume: next.musicVolume,
     eqBands: next.eqBands,
+    eqEnable: true,
     eqPregainDb: next.eqPregainDb,
     eqPointType: next.eqPointType,
     crossover: next.crossover,

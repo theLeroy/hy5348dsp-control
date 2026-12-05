@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Hy5348BleSession } from './ble/webBluetooth'
 import {
   buildAskEffectDetail,
@@ -29,17 +29,25 @@ import {
   twsRoleFromAppMode,
   type ParsedNotify,
 } from './protocol/parsers'
+import { CrossoverViz } from './crossover/CrossoverViz'
+import { EqClassic } from './eq/EqClassic'
+import { EqEditor } from './eq/EqEditor'
+import { readEqViewMode, writeEqViewMode, type EqViewMode } from './eq/eqViewMode'
+import { RgbPreview } from './rgb/RgbPreview'
 import {
   BUTTERWORTH_FILTER_TYPE_LABELS,
-  EQ_FILTER_TYPE_LABELS,
   RGB_EFFECT_MODES,
   type ConnectionPhase,
+  type CrossoverState,
   type DeviceSnapshot,
   type EqBand,
   type GattMap,
   type ProtocolLogEntry,
   type TwsRole,
 } from './protocol/types'
+import { Abbr } from './ui/Abbr'
+import { tip } from './ui/glossary'
+import { ModValueInput } from './ui/ModValueInput'
 import {
   DEFAULT_PROFILE_ID,
   applyProfileToDevice,
@@ -66,6 +74,7 @@ function createInitialDevice(): DeviceSnapshot {
     twsNetworking: false,
     musicVolume: defaults.musicVolume,
     eqBands: defaults.eqBands,
+    eqEnable: true,
     eqPregainDb: defaults.eqPregainDb,
     eqPointType: defaults.eqPointType,
     crossover: defaults.crossover,
@@ -118,6 +127,7 @@ function applyParsedNotify(
       return {
         ...prev,
         eqBands: parsed.bands,
+        eqEnable: parsed.enable,
         eqPregainDb: parsed.pregainDb,
         eqPointType: parsed.pointType,
       }
@@ -181,6 +191,38 @@ export default function App() {
   const [saveNameDraft, setSaveNameDraft] = useState('')
   const [profileNote, setProfileNote] = useState<string | null>(null)
   const [applyOnLoad, setApplyOnLoad] = useState(true)
+  const [eqViewMode, setEqViewMode] = useState<EqViewMode>(readEqViewMode)
+  const [eqApplyNote, setEqApplyNote] = useState<string | null>(null)
+
+  const deviceRef = useRef(device)
+  const eqSlotRef = useRef(eqSlot)
+  const phaseRef = useRef(phase)
+  const sessionRef = useRef(session)
+  const eqApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    deviceRef.current = device
+  }, [device])
+  useEffect(() => {
+    eqSlotRef.current = eqSlot
+  }, [eqSlot])
+  useEffect(() => {
+    phaseRef.current = phase
+  }, [phase])
+  useEffect(() => {
+    sessionRef.current = session
+  }, [session])
+
+  useEffect(() => {
+    return () => {
+      if (eqApplyTimerRef.current) clearTimeout(eqApplyTimerRef.current)
+    }
+  }, [])
+
+  const setEqViewModePref = useCallback((mode: EqViewMode) => {
+    setEqViewMode(mode)
+    writeEqViewMode(mode)
+  }, [])
 
   const selectedProfile = useMemo(
     () => profiles.find((p) => p.id === selectedProfileId) ?? profiles[0]!,
@@ -247,6 +289,7 @@ export default function App() {
     ]
 
     const results: string[] = []
+    let probedEqSlot: number = HY5348_DEFAULT_SLOTS.eq
     for (const probe of probes) {
       const pending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probe.opcode, 1500)
       await ble.write(probe.frame, `post-auth probe ${probe.label}`)
@@ -257,8 +300,19 @@ export default function App() {
         continue
       }
       // onNotify already parses into UI state; summarize here for the probe line.
-      results.push(`${probe.label}:${parseNotify(rx).kind}`)
+      const parsed = parseNotify(rx)
+      results.push(`${probe.label}:${parsed.kind}`)
+      if (parsed.kind === 'effect-main') {
+        const eq = parsed.info.slots.find((s) => s.type === 0x04)
+        if (eq) probedEqSlot = eq.slot
+      }
     }
+
+    // Pull current EQ blob into the UI so live edits start from device state.
+    const eqPending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probedEqSlot, 1500)
+    await ble.write(buildAskEffectDetail(probedEqSlot), `post-auth probe eq-0x${probedEqSlot.toString(16)}`)
+    const eqRx = await eqPending
+    results.push(eqRx ? `eq-0x${probedEqSlot.toString(16)}:${parseNotify(eqRx).kind}` : `eq-0x${probedEqSlot.toString(16)}:timeout`)
     setProbeLabel(results.join(' · '))
   }
 
@@ -335,12 +389,13 @@ export default function App() {
   }
 
   const writeFrame = async (bytes: Uint8Array, label: string) => {
-    if (!session) {
+    const ble = sessionRef.current
+    if (!ble) {
       setError('Connect over BLE first')
       return
     }
     try {
-      await session.write(bytes, label)
+      await ble.write(bytes, label)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
@@ -348,12 +403,117 @@ export default function App() {
     }
   }
 
+  /** Full EQ slot write: `00 <slot> FF` + 53× LE-u16 (`buildEqPayload`). */
+  const applyFullEq = useCallback(
+    async (options?: { label?: string; verify?: boolean; snapshot?: DeviceSnapshot; slot?: number }) => {
+      const ble = sessionRef.current
+      if (!ble || phaseRef.current !== 'ready') {
+        setEqApplyNote('Connect BLE to push EQ to the board.')
+        return
+      }
+      const snap = options?.snapshot ?? deviceRef.current
+      const slot = options?.slot ?? eqSlotRef.current
+      const label = options?.label ?? 'eq-full'
+      try {
+        await ble.write(
+          buildEffectWrite(
+            slot,
+            buildEqPayload({
+              bands: snap.eqBands,
+              pregainDb: snap.eqPregainDb,
+              pointType: snap.eqPointType,
+              enable: snap.eqEnable,
+            }),
+          ),
+          label,
+        )
+        setEqApplyNote(`Wrote EQ → slot 0x${slot.toString(16)}`)
+        setError(null)
+        if (options?.verify !== false) {
+          await ble.write(buildAskEffectDetail(slot), `ask-effect-${slot}`)
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        setError(message)
+        setEqApplyNote(null)
+        pushLog({ direction: 'error', label: message })
+      }
+    },
+    [pushLog],
+  )
+
+  const scheduleEqApply = useCallback(() => {
+    if (eqApplyTimerRef.current) clearTimeout(eqApplyTimerRef.current)
+    eqApplyTimerRef.current = setTimeout(() => {
+      eqApplyTimerRef.current = null
+      void applyFullEq({ label: 'eq-live', verify: false })
+    }, 220)
+  }, [applyFullEq])
+
   const updateBand = (index: number, patch: Partial<EqBand>) => {
+    setDevice((prev) => {
+      const nextBands = prev.eqBands.map((band) =>
+        band.index === index ? { ...band, ...patch } : band,
+      )
+      // Editing a band implies the effect should be active on-wire.
+      const next: DeviceSnapshot = {
+        ...prev,
+        eqBands: nextBands,
+        eqEnable: true,
+      }
+      deviceRef.current = next
+      return next
+    })
+    scheduleEqApply()
+  }
+
+  const updatePregain = (pregainDb: number) => {
+    setDevice((prev) => {
+      const next: DeviceSnapshot = { ...prev, eqPregainDb: pregainDb, eqEnable: true }
+      deviceRef.current = next
+      return next
+    })
+    scheduleEqApply()
+  }
+
+  const updateCrossover = useCallback((patch: Partial<CrossoverState>) => {
     setDevice((prev) => ({
       ...prev,
-      eqBands: prev.eqBands.map((band) => (band.index === index ? { ...band, ...patch } : band)),
+      crossover: { ...prev.crossover, ...patch },
     }))
+  }, [])
+
+  const updateEqEnable = (eqEnable: boolean) => {
+    setDevice((prev) => {
+      const next: DeviceSnapshot = { ...prev, eqEnable }
+      deviceRef.current = next
+      return next
+    })
+    scheduleEqApply()
   }
+
+  /** Restore factory / Profiles “Default” EQ (bands, pregain, enable, pointType). */
+  const resetEq = useCallback(() => {
+    const defaults = createDefaultProfileParams()
+    const snapshot: DeviceSnapshot = {
+      ...deviceRef.current,
+      eqBands: defaults.eqBands,
+      eqPregainDb: defaults.eqPregainDb,
+      eqPointType: defaults.eqPointType,
+      eqEnable: true,
+    }
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    if (eqApplyTimerRef.current) {
+      clearTimeout(eqApplyTimerRef.current)
+      eqApplyTimerRef.current = null
+    }
+    if (sessionRef.current && phaseRef.current === 'ready') {
+      void applyFullEq({ label: 'eq-reset', verify: false, snapshot })
+    } else {
+      setEqApplyNote('Reset to default EQ')
+    }
+  }, [applyFullEq])
 
   const setTwsRole = async (role: Exclude<TwsRole, 'unknown'>) => {
     setDevice((d) => ({ ...d, twsRole: role, twsNetworking: role !== 'standalone' }))
@@ -376,6 +536,7 @@ export default function App() {
           bands: params.eqBands,
           pregainDb: params.eqPregainDb,
           pointType: params.eqPointType,
+          enable: true,
         }),
       ),
       'profile-eq',
@@ -492,11 +653,17 @@ export default function App() {
       <div className="atmosphere" aria-hidden />
       <header className="masthead">
         <div className="brand-block">
-          <h1 className="brand-mark">HY5348DSP</h1>
+          <h1 className="brand-mark">
+            <Abbr term="HY5348DSP" plain>
+              HY5348DSP
+            </Abbr>
+          </h1>
           <p className="brand-sub">HNYATX · BP1048 control</p>
         </div>
         <p className="masthead-lede">
-          BLE control surface for TWS, EQ, crossover, RGB, and saved profiles.
+          <Abbr term="BLE" /> control surface for <Abbr term="TWS" />, <Abbr term="EQ" />,{' '}
+          <Abbr term="Crossover">crossover</Abbr>, <Abbr term="RGB" />, and saved{' '}
+          <Abbr term="Profiles">profiles</Abbr>.
         </p>
         <div className="connect-bar">
           {phase === 'ready' ? (
@@ -509,11 +676,23 @@ export default function App() {
               className="btn primary"
               onClick={() => void connect()}
               disabled={connecting}
+              title={tip('BLE')}
             >
               Connect via Bluetooth
             </button>
           )}
-          <span className={`status status-${phase}`}>{statusLabel}</span>
+          <span
+            className={`status status-${phase}`}
+            title={phase === 'discovering' ? tip('GATT') : undefined}
+          >
+            {phase === 'discovering' ? (
+              <>
+                Discovering <Abbr term="GATT" plain tabIndex={-1} />
+              </>
+            ) : (
+              statusLabel
+            )}
+          </span>
         </div>
         {error ? <p className="error">{error}</p> : null}
         <div className="meta-strip">
@@ -523,28 +702,42 @@ export default function App() {
           {device.sysMain ? (
             <p className="meta-line">
               Sys {device.sysMain.modeLabel} · {device.sysMain.sampleRateLabel}
-              {device.sysMain.sampleRateEnable ? '' : ' (sr off)'} · mclk{' '}
-              {device.sysMain.mclkSourceLabel}
+              {device.sysMain.sampleRateEnable ? (
+                ''
+              ) : (
+                <>
+                  {' '}
+                  (<Abbr term="sr" /> off)
+                </>
+              )}{' '}
+              · <Abbr term="mclk" /> {device.sysMain.mclkSourceLabel}
             </p>
           ) : null}
           {device.effectSlots || device.appMode !== undefined ? (
             <p className="meta-line">
-              {device.appMode !== undefined ? `AppMode 0x${device.appMode.toString(16)}` : null}
+              {device.appMode !== undefined ? (
+                <>
+                  <Abbr term="AppMode" /> 0x{device.appMode.toString(16)}
+                </>
+              ) : null}
               {device.appMode !== undefined && device.effectSlots ? ' · ' : null}
               {device.effectSlots ? `effects ${device.effectSlots.length}` : null}
               {' · '}
-              RGB {device.rgb.effectMode} / {device.rgb.ledCount} leds · bri {device.rgb.brightness}
+              <Abbr term="RGB" /> {device.rgb.effectMode} / {device.rgb.ledCount} leds ·{' '}
+              <Abbr term="bri" /> {device.rgb.brightness}
             </p>
           ) : null}
         </div>
         {!gattMap ? (
           <p className="hint">
-            Use Chrome or Edge. If the chooser is empty, disconnect classic audio for HY5348DSP in
-            macOS Bluetooth settings first.
+            Use Chrome or Edge. If the chooser is empty, disconnect classic audio for{' '}
+            <Abbr term="HY5348DSP" /> in macOS Bluetooth settings first.
           </p>
         ) : null}
         <details className="adv-details">
-          <summary>GATT &amp; discovery</summary>
+          <summary>
+            <Abbr term="GATT" plain tabIndex={-1} /> &amp; discovery
+          </summary>
           {gattMap ? (
             <p className="meta-line">
               service <code>{gattMap.serviceUuid}</code> · write <code>{gattMap.writeUuid}</code>
@@ -558,8 +751,8 @@ export default function App() {
           ) : (
             <p className="hint">Paste probed service UUIDs if discovery is sparse.</p>
           )}
-          <label className="extra-services">
-            Extra services (from gatt_probe)
+          <label className="extra-services" title={tip('gatt_probe')}>
+            Extra services (from <Abbr term="gatt_probe" tabIndex={-1} />)
             <input
               type="text"
               placeholder="0000fff0-0000-1000-8000-00805f9b34fb"
@@ -574,20 +767,21 @@ export default function App() {
       <nav className="tabs" aria-label="Control sections">
         {(
           [
-            ['tws', 'TWS', false],
-            ['eq', 'EQ', false],
-            ['xover', 'Crossover', false],
-            ['rgb', 'RGB', false],
-            ['profiles', 'Profiles', false],
-            ['log', 'Protocol', true],
+            ['tws', 'TWS', 'TWS', false],
+            ['eq', 'EQ', 'EQ', false],
+            ['xover', 'Crossover', 'Crossover', false],
+            ['rgb', 'RGB', 'RGB', false],
+            ['profiles', 'Profiles', 'Profiles', false],
+            ['log', 'Protocol', 'Protocol', true],
           ] as const
-        ).map(([id, label, quiet]) => (
+        ).map(([id, label, tipKey, quiet]) => (
           <button
             key={id}
             type="button"
             className={[tab === id ? 'tab active' : 'tab', quiet ? 'tab-quiet' : '']
               .filter(Boolean)
               .join(' ')}
+            title={tip(tipKey)}
             onClick={() => setTab(id)}
           >
             {label}
@@ -598,11 +792,14 @@ export default function App() {
       <main className="panel">
         {tab === 'tws' ? (
           <section key="tws">
-            <h2>True Wireless Stereo</h2>
+            <h2>
+              True Wireless Stereo (<Abbr term="TWS" />)
+            </h2>
             <p className="section-copy">
-              Networking = <code>00 F0 FD 7E 7F</code> (MSG_BT_TWS_PAIRING). Slave play = AppMode{' '}
-              <code>0x14</code> via <code>00 F0 11 14 00</code>. No TWS-master AppMode exists —
-              master stays on BT music (<code>0x06</code>) + pairing.
+              Networking = <code>00 F0 FD 7E 7F</code> (<Abbr term="MSG" />
+              _BT_TWS_PAIRING). Slave play = <Abbr term="AppMode" /> <code>0x14</code> via{' '}
+              <code>00 F0 11 14 00</code>. No TWS-master AppMode exists — master stays on{' '}
+              <Abbr term="BT" /> music (<code>0x06</code>) + pairing.
             </p>
             <div className="role-grid">
               {(['master', 'slave', 'standalone'] as const).map((role) => (
@@ -610,6 +807,13 @@ export default function App() {
                   key={role}
                   type="button"
                   className={device.twsRole === role ? 'role active' : 'role'}
+                  title={
+                    role === 'master'
+                      ? tip('TWS pairing')
+                      : role === 'slave'
+                        ? tip('AppMode')
+                        : tip('AppMode BT')
+                  }
                   onClick={() => void setTwsRole(role)}
                 >
                   <span>{role}</span>
@@ -627,6 +831,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn primary"
+                title={tip('TWS pairing')}
                 onClick={() => void writeFrame(buildTwsPairing(), 'tws-pairing')}
               >
                 TWS pairing
@@ -634,6 +839,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('MSG slave mode')}
                 onClick={() => void writeFrame(buildTwsSlaveModeMessage(), 'tws-slave-mode-msg')}
               >
                 MSG slave mode
@@ -641,6 +847,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('Ask APP_MODE')}
                 onClick={() => void writeFrame(buildAskFirmwareAppMode(), 'ask-app-mode')}
               >
                 Ask APP_MODE
@@ -648,6 +855,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('AppMode BT')}
                 onClick={() => void writeFrame(buildAppMode(AppMode.BtAudioPlay), 'app-mode-bt')}
               >
                 AppMode BT
@@ -661,21 +869,15 @@ export default function App() {
               </button>
               <label>
                 Music vol
-                <input
-                  type="range"
+                <ModValueInput
+                  aria-label="Music volume"
                   min={0}
                   max={100}
+                  step={1}
                   value={device.musicVolume}
-                  onChange={(e) =>
-                    setDevice((d) => ({ ...d, musicVolume: Number(e.target.value) }))
-                  }
-                  onMouseUp={(e) => {
-                    const value = Number((e.target as HTMLInputElement).value)
-                    void writeFrame(buildMusicVolume(value), `music-vol-${value}`)
-                  }}
-                  onTouchEnd={(e) => {
-                    const value = Number((e.target as HTMLInputElement).value)
-                    void writeFrame(buildMusicVolume(value), `music-vol-${value}`)
+                  onChange={(next) => setDevice((d) => ({ ...d, musicVolume: next }))}
+                  onCommit={(next) => {
+                    void writeFrame(buildMusicVolume(next), `music-vol-${next}`)
                   }}
                 />
               </label>
@@ -685,123 +887,160 @@ export default function App() {
 
         {tab === 'eq' ? (
           <section key="eq">
-            <h2>Equalizer</h2>
+            <h2>
+              Equalizer (<Abbr term="EQ" />)
+            </h2>
             <p className="section-copy">
-              Full 10-band EQ blob from <code>parseEQ</code> / encode: 53× LE-u16 after{' '}
-              <code>FF</code>. Wire type <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>; HY5348
-              default slot <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code> (also{' '}
-              <code>0x8f–0x90</code>, <code>0x93–0x97</code>).
+              Connected sessions <strong>live-apply</strong> band/
+              <Abbr term="Pregain">pregain</Abbr> changes (debounced) to slot{' '}
+              <code>0x{eqSlot.toString(16)}</code> as <code>00 {eqSlot.toString(16)} FF</code> + 53×
+              <Abbr term="LE" />-
+              <Abbr term="u16" />. Use <strong title={tip('Apply EQ')}>Apply EQ</strong> to push
+              immediately and re-read the board. Wire type{' '}
+              <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>; default slot{' '}
+              <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code>.
             </p>
-            <div className="field-row">
-              <label>
-                EQ slot
-                <input
-                  type="number"
-                  min={0x81}
-                  max={0xfb}
-                  value={eqSlot}
-                  onChange={(e) => setEqSlot(Number(e.target.value))}
-                />
-              </label>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => void writeFrame(buildAskEffectMainInfo(), 'ask-effect-main')}
-              >
-                Ask effect main
-              </button>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => void writeFrame(buildAskEffectDetail(eqSlot), `ask-effect-${eqSlot}`)}
-              >
-                Ask detail
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() =>
-                  void writeFrame(
-                    buildEffectWrite(
-                      eqSlot,
-                      buildEqPayload({
-                        bands: device.eqBands,
-                        pregainDb: device.eqPregainDb,
-                        pointType: device.eqPointType,
-                      }),
-                    ),
-                    'eq-full',
-                  )
-                }
-              >
-                Apply full EQ
-              </button>
-            </div>
-            <div className="eq-grid">
-              {device.eqBands.map((band) => (
-                <label key={band.index} className="eq-band">
-                  <span>{band.frequencyHz} Hz</span>
-                  <input
-                    type="range"
-                    min={-12}
-                    max={12}
-                    step={0.5}
-                    value={band.gainDb}
-                    onChange={(e) => updateBand(band.index, { gainDb: Number(e.target.value) })}
+            <div className="eq-toolbar">
+              <div className="field-row">
+                <label title={tip('EQ slot')}>
+                  <Abbr term="EQ slot" tabIndex={-1} />
+                  <ModValueInput
+                    aria-label="EQ slot"
+                    min={0x81}
+                    max={0xfb}
+                    step={1}
+                    value={eqSlot}
+                    onChange={setEqSlot}
+                    format={(v) => `0x${v.toString(16)}`}
                   />
-                  <em>{band.gainDb.toFixed(1)} dB</em>
-                  <select
-                    value={band.filterType}
-                    onChange={(e) =>
-                      updateBand(band.index, { filterType: Number(e.target.value) })
-                    }
-                    aria-label={`Filter type ${band.frequencyHz} Hz`}
-                  >
-                    {EQ_FILTER_TYPE_LABELS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
                 </label>
-              ))}
+                <label className="eq-master-enable">
+                  Effect on
+                  <button
+                    type="button"
+                    className={`eq-toggle-btn${device.eqEnable ? ' is-on' : ''}`}
+                    aria-pressed={device.eqEnable}
+                    onClick={() => updateEqEnable(!device.eqEnable)}
+                  >
+                    {device.eqEnable ? 'On' : 'Off'}
+                  </button>
+                </label>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => void writeFrame(buildAskEffectMainInfo(), 'ask-effect-main')}
+                >
+                  Ask effect main
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() =>
+                    void writeFrame(buildAskEffectDetail(eqSlot), `ask-effect-${eqSlot}`)
+                  }
+                >
+                  Ask detail
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={phase !== 'ready'}
+                  title={tip('Apply EQ')}
+                  onClick={() => void applyFullEq({ label: 'eq-apply', verify: true })}
+                >
+                  Apply EQ
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  title="Restore default EQ curve (flat bands, 0 dB pregain)"
+                  onClick={resetEq}
+                >
+                  Reset
+                </button>
+              </div>
+              <div className="eq-view-label">
+                View
+                <div className="seg-toggle" role="group" aria-label="EQ view mode">
+                  <button
+                    type="button"
+                    className={eqViewMode === 'graph' ? 'is-active' : undefined}
+                    aria-pressed={eqViewMode === 'graph'}
+                    onClick={() => setEqViewModePref('graph')}
+                  >
+                    Graph
+                  </button>
+                  <button
+                    type="button"
+                    className={eqViewMode === 'classic' ? 'is-active' : undefined}
+                    aria-pressed={eqViewMode === 'classic'}
+                    onClick={() => setEqViewModePref('classic')}
+                  >
+                    Sliders
+                  </button>
+                </div>
+              </div>
             </div>
+            {eqApplyNote ? <p className="eq-apply-note">{eqApplyNote}</p> : null}
+            {eqViewMode === 'graph' ? (
+              <EqEditor
+                bands={device.eqBands}
+                pregainDb={device.eqPregainDb}
+                onChangeBand={updateBand}
+                onChangePregain={updatePregain}
+              />
+            ) : (
+              <EqClassic
+                bands={device.eqBands}
+                pregainDb={device.eqPregainDb}
+                onChangeBand={updateBand}
+                onChangePregain={updatePregain}
+              />
+            )}
           </section>
         ) : null}
 
         {tab === 'xover' ? (
           <section key="xover">
-            <h2>Crossover / DRC</h2>
+            <h2>
+              <Abbr term="Crossover" /> / <Abbr term="DRC" />
+            </h2>
             <p className="section-copy">
-              Butterworth = 4× u16 (<code>enable, filterType, order, cutFreq</code>), type{' '}
+              <Abbr term="Butterworth" /> = 4× <Abbr term="u16" /> (
+              <code>enable, filterType, order, cutFreq</code>), type{' '}
               <code>0x{EFFECT_TYPE_HINTS.butterworth.toString(16)}</code>, default slot{' '}
               <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. DRC crossoverFreq1/2
               sit inside the 27-word DRC blob (type{' '}
               <code>0x{EFFECT_TYPE_HINTS.drc.toString(16)}</code>, slot{' '}
               <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code>).
             </p>
+            <CrossoverViz crossover={device.crossover} onChange={updateCrossover} />
             <div className="field-row">
-              <label>
-                DRC slot
-                <input
-                  type="number"
+              <label title={tip('DRC slot')}>
+                <Abbr term="DRC slot" tabIndex={-1} />
+                <ModValueInput
+                  aria-label="DRC slot"
                   min={0x81}
                   max={0xfb}
+                  step={1}
                   value={drcSlot}
-                  onChange={(e) => setDrcSlot(Number(e.target.value))}
+                  onChange={setDrcSlot}
+                  format={(v) => `0x${v.toString(16)}`}
                 />
               </label>
-              <label>
-                Butterworth slot
-                <input
-                  type="number"
+              <label title={tip('Butterworth slot')}>
+                <Abbr term="Butterworth slot" tabIndex={-1} />
+                <ModValueInput
+                  aria-label="Butterworth slot"
                   min={0x81}
                   max={0xfb}
+                  step={1}
                   value={butterSlot}
-                  onChange={(e) => setButterSlot(Number(e.target.value))}
+                  onChange={setButterSlot}
+                  format={(v) => `0x${v.toString(16)}`}
                 />
               </label>
-              <label>
+              <label title={tip('Butterworth')}>
                 Butterworth type
                 <select
                   value={device.crossover.filterType}
@@ -813,7 +1052,11 @@ export default function App() {
                   }
                 >
                   {BUTTERWORTH_FILTER_TYPE_LABELS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      title={opt.value === 0 ? tip('LP') : tip('HP')}
+                    >
                       {opt.label}
                     </option>
                   ))}
@@ -821,28 +1064,36 @@ export default function App() {
               </label>
             </div>
             <div className="field-row">
-              <label>
-                DRC Freq 1
-                <input
-                  type="number"
+              <label title={tip('DRC Freq 1')}>
+                <Abbr term="DRC Freq 1" tabIndex={-1} />
+                <ModValueInput
+                  aria-label="DRC frequency 1"
+                  min={20}
+                  max={20_000}
+                  step={1}
+                  suffix="Hz"
                   value={device.crossover.freq1Hz}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      crossover: { ...d.crossover, freq1Hz: Number(e.target.value) },
+                      crossover: { ...d.crossover, freq1Hz: next },
                     }))
                   }
                 />
               </label>
-              <label>
-                DRC Freq 2
-                <input
-                  type="number"
+              <label title={tip('DRC Freq 2')}>
+                <Abbr term="DRC Freq 2" tabIndex={-1} />
+                <ModValueInput
+                  aria-label="DRC frequency 2"
+                  min={20}
+                  max={20_000}
+                  step={1}
+                  suffix="Hz"
                   value={device.crossover.freq2Hz}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      crossover: { ...d.crossover, freq2Hz: Number(e.target.value) },
+                      crossover: { ...d.crossover, freq2Hz: next },
                     }))
                   }
                 />
@@ -850,6 +1101,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn primary"
+                title={tip('Apply DRC blob')}
                 onClick={() =>
                   void writeFrame(
                     buildEffectWrite(
@@ -867,28 +1119,35 @@ export default function App() {
               </button>
             </div>
             <div className="field-row">
-              <label>
+              <label title={tip('Butterworth')}>
                 Butterworth cut
-                <input
-                  type="number"
+                <ModValueInput
+                  aria-label="Butterworth cut frequency"
+                  min={20}
+                  max={20_000}
+                  step={1}
+                  suffix="Hz"
                   value={device.crossover.cutFreqHz}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      crossover: { ...d.crossover, cutFreqHz: Number(e.target.value) },
+                      crossover: { ...d.crossover, cutFreqHz: next },
                     }))
                   }
                 />
               </label>
               <label>
                 Order
-                <input
-                  type="number"
+                <ModValueInput
+                  aria-label="Butterworth filter order"
+                  min={1}
+                  max={8}
+                  step={1}
                   value={device.crossover.filterOrder}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      crossover: { ...d.crossover, filterOrder: Number(e.target.value) },
+                      crossover: { ...d.crossover, filterOrder: next },
                     }))
                   }
                 />
@@ -896,6 +1155,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn primary"
+                title={tip('Apply Butterworth')}
                 onClick={() =>
                   void writeFrame(
                     buildEffectWrite(
@@ -918,12 +1178,16 @@ export default function App() {
 
         {tab === 'rgb' ? (
           <section key="rgb">
-            <h2>RGB / WS2812</h2>
+            <h2>
+              <Abbr term="RGB" /> / <Abbr term="WS2812" />
+            </h2>
             <p className="section-copy">
-              Full <code>MvsRgbConfig.toBytes</code> (104-byte body): enables, lights, ledCount,
-              hw modes, 26 main RGB colors, maxEnergy, fx, rhythm flags, 3 extend colors, colorNum,
-              speed. TX <code>00 F5</code> + body; save <code>00 F4</code>.
+              Full <code>MvsRgbConfig.toBytes</code> (104-byte body): enables, lights, ledCount,{' '}
+              <Abbr term="HW">hw</Abbr> modes, 26 main RGB colors, maxEnergy, <Abbr term="FX">fx</Abbr>
+              , rhythm flags, 3 extend colors, colorNum, speed. TX <code>00 F5</code> + body; save{' '}
+              <code>00 F4</code>.
             </p>
+            <RgbPreview rgb={device.rgb} />
             <div className="field-row">
               <label className="check">
                 <input
@@ -935,7 +1199,7 @@ export default function App() {
                 />
                 Main LED
               </label>
-              <label className="check">
+              <label className="check" title={tip('Ext')}>
                 <input
                   type="checkbox"
                   checked={device.rgb.extendEnabled}
@@ -945,7 +1209,7 @@ export default function App() {
                 />
                 Extend
               </label>
-              <label className="check">
+              <label className="check" title={tip('Rhythm')}>
                 <input
                   type="checkbox"
                   checked={device.rgb.rhythmEnabled}
@@ -953,7 +1217,7 @@ export default function App() {
                     setDevice((d) => ({ ...d, rgb: { ...d.rgb, rhythmEnabled: e.target.checked } }))
                   }
                 />
-                Rhythm
+                <Abbr term="Rhythm" tabIndex={-1} />
               </label>
             </div>
             <div className="field-row">
@@ -974,50 +1238,53 @@ export default function App() {
               </label>
               <label>
                 LED count
-                <input
-                  type="number"
+                <ModValueInput
+                  aria-label="LED count"
                   min={1}
                   max={255}
+                  step={1}
                   value={device.rgb.ledCount}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      rgb: { ...d.rgb, ledCount: Number(e.target.value) },
+                      rgb: { ...d.rgb, ledCount: next },
                     }))
                   }
                 />
               </label>
               <label>
                 Speed
-                <input
-                  type="number"
+                <ModValueInput
+                  aria-label="RGB speed"
                   min={1}
                   max={65535}
+                  step={1}
                   value={device.rgb.speed}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      rgb: { ...d.rgb, speed: Number(e.target.value) },
+                      rgb: { ...d.rgb, speed: next },
                     }))
                   }
                 />
               </label>
-              <label>
-                Main HW mode
-                <input
-                  type="number"
+              <label title={tip('Main HW mode')}>
+                <Abbr term="Main HW mode" tabIndex={-1} />
+                <ModValueInput
+                  aria-label="Main hardware mode"
                   min={0}
                   max={255}
+                  step={1}
                   value={device.rgb.mainHardwareMode}
-                  onChange={(e) =>
+                  onChange={(next) =>
                     setDevice((d) => ({
                       ...d,
-                      rgb: { ...d.rgb, mainHardwareMode: Number(e.target.value) },
+                      rgb: { ...d.rgb, mainHardwareMode: next },
                     }))
                   }
                 />
               </label>
-              <label>
+              <label title={tip('FX')}>
                 Effect
                 <select
                   value={device.rgb.effectMode}
@@ -1035,6 +1302,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('Ask RGB')}
                 onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
               >
                 Ask RGB
@@ -1042,6 +1310,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn primary"
+                title={tip('Apply RGB')}
                 onClick={() => void writeFrame(buildRgbPayload(device.rgb), 'rgb-config')}
               >
                 Apply RGB
@@ -1049,6 +1318,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('Save flash')}
                 onClick={() => void writeFrame(buildRgbSaveFlash(), 'rgb-save')}
               >
                 Save flash
@@ -1059,11 +1329,16 @@ export default function App() {
 
         {tab === 'profiles' ? (
           <section key="profiles" className="profiles-section">
-            <h2>Profiles</h2>
+            <h2>
+              <Abbr term="Profiles" plain>
+                Profiles
+              </Abbr>
+            </h2>
             <p className="section-copy">
-              Snapshots of EQ, crossover/DRC, RGB, volume, and effect slots. Built-in{' '}
-              <strong>Default</strong> resets the UI to factory values and cannot be renamed or
-              deleted. User profiles persist in this browser via localStorage.
+              Snapshots of <Abbr term="EQ" />, crossover/<Abbr term="DRC" />, <Abbr term="RGB" />,
+              volume, and effect slots. Built-in <strong>Default</strong> resets the UI to factory
+              values and cannot be renamed or deleted. User profiles persist in this browser via
+              localStorage.
             </p>
             <div className="profile-groups">
               <div className="profile-group">
@@ -1113,7 +1388,7 @@ export default function App() {
                       checked={applyOnLoad}
                       onChange={(e) => setApplyOnLoad(e.target.checked)}
                     />
-                    Apply to device when BLE connected
+                    Apply to device when <Abbr term="BLE" tabIndex={-1} /> connected
                   </label>
                 </div>
               </div>
@@ -1160,29 +1435,39 @@ export default function App() {
             </div>
             {profileNote ? <p className="profile-note">{profileNote}</p> : null}
             <p className="hint">
-              Snapshot includes music volume, 10 EQ bands (+ pregain / point type), Butterworth +
-              DRC crossover freqs, full RGB config, and EQ/DRC/Butterworth slot ids — not TWS role
-              or connection state.
+              Snapshot includes music volume, 10 <Abbr term="EQ" /> bands (+{' '}
+              <Abbr term="Pregain">pregain</Abbr> / point type), <Abbr term="Butterworth" /> +{' '}
+              <Abbr term="DRC" /> crossover freqs, full <Abbr term="RGB" /> config, and
+              EQ/DRC/Butterworth slot ids — not <Abbr term="TWS" /> role or connection state.
             </p>
           </section>
         ) : null}
 
         {tab === 'log' ? (
           <section key="log">
-            <h2>Protocol log</h2>
+            <h2>
+              <Abbr term="Protocol" plain>
+                Protocol
+              </Abbr>{' '}
+              log
+            </h2>
             <p className="section-copy">
-              Post-auth TX is plaintext <code>00 | opcode | payload</code> (no AES). Auth keeps{' '}
-              <code>00 EC len … 16</code>. Auto-probe after auth: <code>01</code> / <code>80</code>{' '}
-              / <code>F5</code> / <code>EF</code> (safe app-mode read; mutating <code>F0</code> is
-              manual only).
+              Post-auth TX is plaintext{' '}
+              <code title={tip('opcode')}>00 | opcode | payload</code> (no <Abbr term="AES" />
+              ). Auth keeps <code>00 EC len … 16</code>. Auto-probe after auth: <code>01</code> /{' '}
+              <code>80</code> / <code>F5</code> / <code>EF</code> (safe{' '}
+              <Abbr term="AppMode">app-mode</Abbr> read; mutating <code>F0</code> is manual only).
             </p>
             {device.sysMain || device.effectSlots ? (
               <div className="probe-summary">
                 {device.sysMain ? (
                   <p>
-                    <strong>Sys 01</strong> {device.sysMain.modeLabel} · reset{' '}
-                    {device.sysMain.resetLabel} · {device.sysMain.sampleRateLabel}
-                    {device.sysMain.sampleRateEnable ? '' : ' off'} · mclk{' '}
+                    <strong title={tip('Sys 01')}>
+                      <Abbr term="Sys 01" plain tabIndex={-1} />
+                    </strong>{' '}
+                    {device.sysMain.modeLabel} · reset {device.sysMain.resetLabel} ·{' '}
+                    {device.sysMain.sampleRateLabel}
+                    {device.sysMain.sampleRateEnable ? '' : ' off'} · <Abbr term="mclk" />{' '}
                     {device.sysMain.mclkSourceLabel}
                     {device.sysMain.mclkSourceEnable ? '' : ' off'} · defaultSet=
                     {device.sysMain.sysDefaultSet}
@@ -1190,16 +1475,23 @@ export default function App() {
                 ) : null}
                 {device.effectSlots ? (
                   <p>
-                    <strong>Effects 80</strong> {device.effectSlots.length} slots · EQ{' '}
-                    <code>0x{eqSlot.toString(16)}</code> · DRC <code>0x{drcSlot.toString(16)}</code>{' '}
-                    · Butterworth <code>0x{butterSlot.toString(16)}</code>
+                    <strong title={tip('Effects 80')}>
+                      <Abbr term="Effects 80" plain tabIndex={-1} />
+                    </strong>{' '}
+                    {device.effectSlots.length} slots · <Abbr term="EQ" />{' '}
+                    <code>0x{eqSlot.toString(16)}</code> · <Abbr term="DRC" />{' '}
+                    <code>0x{drcSlot.toString(16)}</code> · <Abbr term="Butterworth" />{' '}
+                    <code>0x{butterSlot.toString(16)}</code>
                   </p>
                 ) : null}
                 <p>
-                  <strong>RGB F5</strong> main={device.rgb.mainEnabled ? 'on' : 'off'} extend=
-                  {device.rgb.extendEnabled ? 'on' : 'off'} fx={device.rgb.effectMode} leds=
-                  {device.rgb.ledCount} bri={device.rgb.brightness}/{device.rgb.extendBrightness} speed=
-                  {device.rgb.speed}
+                  <strong title={tip('RGB F5')}>
+                    <Abbr term="RGB F5" plain tabIndex={-1} />
+                  </strong>{' '}
+                  main={device.rgb.mainEnabled ? 'on' : 'off'} extend=
+                  {device.rgb.extendEnabled ? 'on' : 'off'} <Abbr term="FX">fx</Abbr>=
+                  {device.rgb.effectMode} leds={device.rgb.ledCount} <Abbr term="bri" />=
+                  {device.rgb.brightness}/{device.rgb.extendBrightness} speed={device.rgb.speed}
                 </p>
               </div>
             ) : null}
@@ -1208,6 +1500,7 @@ export default function App() {
                 type="button"
                 className="btn primary"
                 disabled={!session || phase !== 'ready'}
+                title={tip('Re-probe 01/80/F5/EF')}
                 onClick={() => {
                   if (!session) return
                   void runPostAuthProbes(session)
@@ -1241,6 +1534,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('Sys 01')}
                 onClick={() => void writeFrame(buildAskSystemControl(0x01), 'ask-sys-01')}
               >
                 Ask status 01
@@ -1248,6 +1542,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
+                title={tip('Ask RGB F5')}
                 onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
               >
                 Ask RGB F5
@@ -1299,7 +1594,9 @@ export default function App() {
       </main>
 
       <footer className="footer">
-        <span>Open-source control client · opcodes from blutter ASM</span>
+        <span>
+          Open-source control client · <Abbr term="opcode">opcodes</Abbr> from blutter ASM
+        </span>
       </footer>
     </div>
   )
