@@ -8,8 +8,10 @@
  * - Timeout: `Duration` object `0xf4240` µs = **1s** → `notSupported` / continue
  * - Challenge: `generateRandomString` → `Iterable.generate(8)` over `[a-zA-Z0-9]`
  * - Nonce: `_GrowableList(8)` filled via `Random.secure().nextInt(256)`
- * - CRC-8 nibble (IL): poly 0x07 over `block.sublist(1)` (34 bytes); live boards may
- *   disagree — web client soft-warns rather than disconnecting
+ * - CRC-8: poly 0x07, init 0; Arg1 at `data[3]`; body = `data[4..36]` (33 bytes).
+ *   IL takes `sublist(3,38)` then `_calculateCrc8(sublist(1), len-1)` (34 bytes);
+ *   live HY5348DSP Arg1 equals CRC of the first 33 of those bytes (exclude final
+ *   block byte) — full byte match, not only the low nibble the app compares.
  *
  * PBKDF2 / ChaCha20 are NOT part of this handshake (PointyCastle only).
  */
@@ -93,10 +95,26 @@ function readInt32LE(data: Uint8Array, offset: number): number {
 }
 
 /**
+ * CRC body for auth Arg1 — live board / capture-proven range.
+ *
+ * IL: `block = data.sublist(3, 38)` (35 bytes), then
+ * `_calculateCrc8(block.sublist(1), block.length - 1)` → 34 bytes.
+ * Board Arg1 (`data[3]`) equals `crc8(block.sublist(1, block.length - 1))`
+ * (33 bytes = `data[4..36]`), poly 0x07. App compares low nibbles only.
+ */
+export function authArg1CrcBody(data: Uint8Array): Uint8Array {
+  const block = data.subarray(3, 38)
+  return block.subarray(1, block.length - 1)
+}
+
+/**
  * `MvsDeviceAuthProtocol.verifyAuthResponse(data)`.
  *
  * CRC block = `data.sublist(3, 38)`; compare `(block[0] & 0xf)` to
- * `(crc8(block[1..]) & 0xf)` with poly 0x07.
+ * `(crc8(body[0..32]) & 0xf)` with poly 0x07 (see `authArg1CrcBody`).
+ * Live HY5348DSP Arg1 nibbles are flaky across challenges (33-byte vs IL
+ * 34-byte bodies disagree). Soft-warn only — never fail connect when header,
+ * status, length, device id, and timestamp otherwise look good.
  * Device ID = LE u64 at offset 19; timestamp = LE i32 at offset 23.
  */
 export function verifyAuthResponse(data: Uint8Array): AuthVerifyResult {
@@ -122,15 +140,16 @@ export function verifyAuthResponse(data: Uint8Array): AuthVerifyResult {
     return { ok: false, status: 'failed', reason: `Auth Error(4): ${data.length} < 51` }
   }
 
-  // IL: `data.sublist(3, 38)` then `_calculateCrc8(block.sublist(1), block.length-1)`
-  // (34 bytes), poly 0x07, compare low nibbles. Live HY5348DSP captures (2026-12-05)
-  // return well-formed `A5 5A EC` frames and accept post-auth opcodes even when this
-  // nibble check fails across successive challenges — soft-warn instead of failing.
   const block = data.subarray(3, 38)
+  const crcBody = authArg1CrcBody(data)
   const argNibble = block[0]! & 0x0f
-  const crcNibble = crc8(block.subarray(1)) & 0x0f
-  const crcWarning =
-    argNibble !== crcNibble ? `Arg1 mismatch (soft): ${argNibble} != ${crcNibble}` : undefined
+  const crcNibble = crc8(crcBody) & 0x0f
+  // IL also CRCs the full 34-byte `block.sublist(1)`; live boards disagree
+  // between 33- and 34-byte bodies, so Arg1 mismatch is advisory only.
+  const crcWarned =
+    argNibble !== crcNibble
+      ? `Arg1 mismatch (soft): ${argNibble} != ${crcNibble}`
+      : undefined
 
   const deviceId = readUint64LE(data, 19)
   const timestamp = readInt32LE(data, 23)
@@ -141,7 +160,13 @@ export function verifyAuthResponse(data: Uint8Array): AuthVerifyResult {
     return { ok: false, status: 'failed', reason: 'timestamp is zero' }
   }
 
-  return { ok: true, status: 'success', deviceId, timestamp, reason: crcWarning }
+  return {
+    ok: true,
+    status: 'success',
+    deviceId,
+    timestamp,
+    ...(crcWarned ? { reason: crcWarned } : {}),
+  }
 }
 
 export function isAuthResponse(data: Uint8Array): boolean {

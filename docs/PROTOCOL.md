@@ -79,12 +79,13 @@ IL evidence (`verifyAuthResponse`):
 - `"Auth Error(5): "` when `data[4] ≠ 0`
 - `"Invalid Error(3): "` when `data[5] ≠ 0x20`
 - `"Auth Error(4): " … " < "` when `len < 0x33`
-- CRC block = `data.sublist(3, 38)` (35 bytes); IL logs `"Arg1 mismatch: "` if
-  `(block[0] & 0xf) ≠ (crc8(block.sublist(1), len-1) & 0xf)` — poly **`0x07`**,
-  init 0. **Live 2026-12-05:** two successive auth RX frames both `A5 5A EC` /
-  status 0 / len 51, but the IL nibble check does **not** pass consistently;
-  post-auth `00 01` / `00 80 00` / `00 F5` still get notifies. Web client
-  **soft-warns** on CRC and continues (hard-fail would false-disconnect).
+- CRC block = `data.sublist(3, 38)` (35 bytes). IL calls
+  `_calculateCrc8(block.sublist(1), block.length - 1)` (34 bytes) and logs
+  `"Arg1 mismatch: "` if `(block[0] & 0xf) ≠ (crc & 0xf)` — poly **`0x07`**,
+  init 0. **Live board** (`tools/auth_live_2026-12-05.json`): Arg1 (`data[3]`)
+  equals CRC-8 of **33** bytes `data[4..36]` (exclude the final block byte);
+  full byte match `0x2E`. Web client uses that 33-byte body + nibble compare;
+  **mismatch is soft-warn only** (still `ok: true` when header/status/id/ts pass).
 - Device ID = `_bytesToInt64(data.sublist(19, 46))` → LE u64 at **offset 19**
 - Timestamp = `_bytesToInt32(data.sublist(23, 50))` → LE i32 at **offset 23**
 - Success log: `"Auth verification passed - Device ID: " … ", Timestamp: "`
@@ -98,7 +99,7 @@ A5 | 5A | EC | arg@3… | status@4=00 | claimedLen@5=20 | … | id@19 u64le | ts
 | 0..2 | `A5 5A EC` |
 | 4 | `0x00` (else Auth Error 5) |
 | 5 | `0x20` (else Invalid Error 3) |
-| 3..37 | CRC block (IL nibble check; soft on live board) |
+| 4..36 | CRC-8 body (33 bytes); low nibble ↔ `data[3] & 0xf` |
 | 19..26 | device id `u64` LE (≠ 0) |
 | 23..26 | timestamp `i32` LE (≠ 0; overlaps last 4 bytes of id field) |
 
@@ -135,7 +136,7 @@ enum objects in `pp.txt`.
 | Op | Dir | Name | TX layout |
 |---|---|---|---|
 | `EC` | TX/RX | Auth | `00 EC len … 16` / `A5 5A EC …` (special) |
-| `01` | TX/RX | Sys MainInfo | `00 01` |
+| `01` | TX/RX | Sys MainInfo | `00 01` (see layout below) |
 | `03` | TX/RX | Sys PGA0 | `00 03` |
 | `04` | TX/RX | Sys ADC0 | `00 04` |
 | `05` | TX/RX | Sys AGC0 | `00 05` |
@@ -165,6 +166,34 @@ enum objects in `pp.txt`.
 | `F9` | TX/RX | Effect name (new) | |
 | `FA` | TX/RX | Device settings | Ask `00 FA`; Set `00 FA <type> <val…>` |
 | `FD` | TX | Effect save flash | `00 FD` |
+
+### Sys MainInfo (`00 01` → `A5 5A 01 …`)
+
+Live HY5348DSP sample (20 B):
+`a5 5a 01 0f ff 00 00 00 00 01 00 08 00 01 00 00 00 01 00 16`
+
+ASM `parseMainInfo` + `check()` / `parseAllMethod`:
+
+| Off | Field |
+|---|---|
+| 0..2 | `A5 5A 01` |
+| 3 | length (`0x0F`) |
+| 4 | status **`0xFF`** (required by `check()`; not `0x00`) |
+| 5..18 | **7× LE u16** words (trailer `16` at end) |
+
+Word order (`MvsSysMainInfo`):
+
+| # | Field | Live | Meaning |
+|---|---|---|---|
+| 0 | `mode` | `0` | `MvsSystemStatus` Standard/Sleep |
+| 1 | `reset` | `0` | `MvsSystemReset` Standard/Reset |
+| 2 | `sampleRateEnable` | `1` | bool (`1` = true) |
+| 3 | `sampleRate` | `8` | enum idx → **HZ48000** |
+| 4 | `mclkSourceEnable` | `1` | bool |
+| 5 | `mclkSource` | `0` | `PLL_CLK1` |
+| 6 | `sysDefaultSet` | `1` | raw u16 |
+
+Sample-rate enum index order: HZ8000…HZ32000, HZ44100(`7`), **HZ48000(`8`)**, HZ88200…HZ192000.
 
 ### Func control (`00 F0 <type> <val_lo> <val_hi>`)
 
@@ -221,7 +250,11 @@ Body (104 bytes) from `toBytes` @ `0x5dd524` / `handleRgbConfigValue`:
 | 102..103 | `extendLedSpeed` | u16 LE |
 
 RX notify strips to body via `sublist(5, len-1)` after `A5 5A F5 …`.
-Write-fail ACK: body starts with status `01` / `FF`.
+Write-fail ACK: `data[4]==0` and `data[5]==0xFF`.
+
+Live HY5348DSP sample (110 B → 104-byte body): main/extend on, lights `0x50`,
+`ledCount=30`, fx index **64** (`custom7`), extend colors G/R/empty, `extColorNum=2`,
+`speed=1000`.
 
 ### Effect write blob format (ASM-complete for EQ / Butterworth / DRC size)
 
@@ -401,20 +434,26 @@ format RGB/GRB, main/extend/rhythm LED groups, brightness, led count, …).
 | `src/protocol/crypto.ts` | Key reconstruct, AES-SIC config crypto, metaV2 AES-ECB |
 | `src/protocol/opcodes.ts` | Confirmed opcode / func-control / raw-message constants |
 | `src/protocol/commands.ts` | TWS / volume / mute / RGB / effect / system builders |
+| `src/protocol/parsers.ts` | Notify parsers for `01` / `80` / `F5` / `EF` / EQ·DRC·BW |
 | `src/protocol/framing.ts` | Auth `00\|op\|len\|…\|16` + post-auth `00\|op\|payload` |
 | `src/ble/webBluetooth.ts` | `authenticate()`, `waitForNotify()` on connect |
-| `src/App.tsx` | UI for TWS, volume, EQ slot, RGB, protocol probes |
+| `src/App.tsx` | UI + auto-probe after auth; parsed fields in Protocol tab |
 
-## Open items (need live board)
+## Open items (need live board / UI polish)
 
-1. Re-verify auth CRC path (`tools/auth_live_2026-12-05.json` got `A5 5A EC…`
-   but `verifyAuthResponse` reported Arg1 mismatch; post-auth probes still
-   returned `01` / `80` / `F5`).
-2. Spot-check one live RGB `F5` notify against the 104-byte layout (endian /
-   color order already locked in ASM; a sample body is in the auth capture).
-3. Device-settings (`FA`) type/value map for power / presets beyond RawMessage.
-4. Confirm which of the multiple EQ / DRC / Butterworth slots the stock app
-   binds to which UI path (defaults: `0x8E` / `0x91` / `0x9A`).
+1. Web UI auto-probe `01`/`80`/`F5`/`EF` after auth — confirm on Mac Chrome that
+   parsed Sys / effects / RGB / AppMode fill the Protocol summary.
+2. Apply EQ / Butterworth / DRC writes and confirm detail notifies parse back into
+   the sliders (ask-detail path).
+3. TWS master/slave: pairing + AppMode `0x14` / `0x06` are wired; confirm live
+   role transitions and whether `EF` reports `TwsSlavePlay`.
+4. Device-settings (`FA`) type/value map for power / presets beyond RawMessage.
+5. Confirm which EQ / DRC / Butterworth slots the stock app binds (defaults
+   `0x8E` / `0x91` / `0x9A`; auto-probe updates from `80`).
+
+Auth Arg1 soft-CRC is done (`verifyAuthResponse` warns on nibble mismatch, connect
+continues). Prefer the 33-byte CRC body (`data[4..36]`) over the literal IL
+34-byte slice — see `tools/auth_live_2026-12-05.json` / [LIVE_TEST.md](LIVE_TEST.md).
 
 After a successful auth, use **Send raw** with post-auth shape `00 | op | payload`
 (not the auth len/trailer form).

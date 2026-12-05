@@ -14,7 +14,7 @@ See `docs/PROTOCOL.md` and `apps/web/src/protocol/auth.ts`.
 Key classes (ASM):
 
 - `protocol/service/mvs_device_auth_protocol.dart`
-- `utils/oldwu_util.dart` (`generateRandomString` → 4 chars)
+- `utils/oldwu_util.dart` (`generateRandomString`; auth uses **8** alphanumerics)
 - `protocol/util/mvs_ble_util.dart` (`initDeviceInfo` calls authenticate)
 
 ## metaV2 decrypt
@@ -53,5 +53,9 @@ Offline-recovered (2026-12-05, no new BLE needed):
   + `handleEffectMainInfo` (`slot = 0x81 + index`); first EQ=`0x8E`, DRC=`0x91`,
   Butterworth=`0x9A`
 
-Still open: auth CRC Arg1 mismatch in that capture; which multi-slot instance
-the stock UI prefers; FA device-settings map.
+Auth Arg1: IL CRCs 34 bytes after `sublist(3,38)`; live board Arg1 matches
+CRC-8 of 33 bytes `data[4..36]` (see `auth.ts` / `tools/assert_auth_crc.mjs`).
+Web `verifyAuthResponse` soft-warns on nibble mismatch and still succeeds
+(header/status/id/ts OK); see `docs/LIVE_TEST.md`.
+
+Still open: which multi-slot instance the stock UI prefers; FA device-settings map.

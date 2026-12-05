@@ -5,6 +5,7 @@ import {
   buildAskEffectMainInfo,
   buildAskFirmwareAppMode,
   buildAskRgbConfig,
+  buildAskSystemControl,
   buildAskSystemControlAll,
   buildAppMode,
   buildButterworthPayload,
@@ -20,7 +21,14 @@ import {
   buildTwsSlaveModeMessage,
   EFFECT_TYPE_HINTS,
 } from './protocol/commands'
-import { AppMode, HY5348_DEFAULT_SLOTS, Opcode } from './protocol/opcodes'
+import { notifyOpcode } from './protocol/framing'
+import { AppMode, HY5348_DEFAULT_SLOTS, Opcode, SystemControlType } from './protocol/opcodes'
+import {
+  parseNotify,
+  summarizeParsedNotify,
+  twsRoleFromAppMode,
+  type ParsedNotify,
+} from './protocol/parsers'
 import {
   BUTTERWORTH_FILTER_TYPE_LABELS,
   DEFAULT_EQ_BANDS,
@@ -61,6 +69,87 @@ const initialDevice: DeviceSnapshot = {
 
 type TabId = 'tws' | 'eq' | 'xover' | 'rgb' | 'log'
 
+function applyParsedNotify(
+  prev: DeviceSnapshot,
+  parsed: ParsedNotify,
+): DeviceSnapshot {
+  switch (parsed.kind) {
+    case 'sys-main':
+      return {
+        ...prev,
+        sysMain: {
+          mode: parsed.info.mode,
+          modeLabel: parsed.info.modeLabel,
+          reset: parsed.info.reset,
+          resetLabel: parsed.info.resetLabel,
+          sampleRateEnable: parsed.info.sampleRateEnable,
+          sampleRate: parsed.info.sampleRate,
+          sampleRateLabel: parsed.info.sampleRateLabel,
+          mclkSourceEnable: parsed.info.mclkSourceEnable,
+          mclkSource: parsed.info.mclkSource,
+          mclkSourceLabel: parsed.info.mclkSourceLabel,
+          sysDefaultSet: parsed.info.sysDefaultSet,
+        },
+      }
+    case 'effect-main': {
+      const eq = parsed.info.slots.find((s) => s.type === 0x04)
+      const drc = parsed.info.slots.find((s) => s.type === 0x02)
+      const butter = parsed.info.slots.find((s) => s.type === 0x6f)
+      return {
+        ...prev,
+        effectSlots: parsed.info.slots.map(({ slot, type, name }) => ({ slot, type, name })),
+        rawInfo: {
+          ...prev.rawInfo,
+          defaultEqSlot: eq?.slot,
+          defaultDrcSlot: drc?.slot,
+          defaultButterSlot: butter?.slot,
+        },
+      }
+    }
+    case 'rgb':
+      return { ...prev, rgb: parsed.rgb }
+    case 'eq':
+      return {
+        ...prev,
+        eqBands: parsed.bands,
+        eqPregainDb: parsed.pregainDb,
+        eqPointType: parsed.pointType,
+      }
+    case 'butterworth':
+      return {
+        ...prev,
+        crossover: {
+          ...prev.crossover,
+          filter: 'butterworth',
+          cutFreqHz: parsed.crossover.cutFreqHz,
+          filterOrder: parsed.crossover.filterOrder,
+          filterType: parsed.crossover.filterType,
+        },
+      }
+    case 'drc':
+      return {
+        ...prev,
+        crossover: {
+          ...prev.crossover,
+          freq1Hz: parsed.crossoverFreq1Hz,
+          freq2Hz: parsed.crossoverFreq2Hz,
+        },
+      }
+    case 'app-mode': {
+      const primary = parsed.info.primary
+      const role = twsRoleFromAppMode(primary)
+      return {
+        ...prev,
+        appMode: primary ?? undefined,
+        twsRole: role === 'unknown' ? prev.twsRole : role,
+        twsNetworking: role === 'slave' || prev.twsNetworking,
+      }
+    }
+    default:
+      return prev
+  }
+}
+
 export default function App() {
   const [phase, setPhase] = useState<ConnectionPhase>('idle')
   const [error, setError] = useState<string | null>(null)
@@ -75,9 +164,10 @@ export default function App() {
   const [customHex, setCustomHex] = useState('00 f0 fd 7e 7f')
   const [session, setSession] = useState<Hy5348BleSession | null>(null)
   const [authLabel, setAuthLabel] = useState<string | null>(null)
-  const [eqSlot, setEqSlot] = useState(HY5348_DEFAULT_SLOTS.eq)
-  const [drcSlot, setDrcSlot] = useState(HY5348_DEFAULT_SLOTS.drc)
-  const [butterSlot, setButterSlot] = useState(HY5348_DEFAULT_SLOTS.butterworth)
+  const [probeLabel, setProbeLabel] = useState<string | null>(null)
+  const [eqSlot, setEqSlot] = useState<number>(HY5348_DEFAULT_SLOTS.eq)
+  const [drcSlot, setDrcSlot] = useState<number>(HY5348_DEFAULT_SLOTS.drc)
+  const [butterSlot, setButterSlot] = useState<number>(HY5348_DEFAULT_SLOTS.butterworth)
 
   const pushLog = useCallback((entry: Omit<ProtocolLogEntry, 'id' | 'at'> & { id?: string }) => {
     setLogs((prev) =>
@@ -93,6 +183,24 @@ export default function App() {
       ].slice(0, 200),
     )
   }, [])
+
+  const ingestNotify = useCallback(
+    (bytes: Uint8Array) => {
+      const parsed = parseNotify(bytes)
+      if (parsed.kind === 'unknown') return
+      setDevice((prev) => applyParsedNotify(prev, parsed))
+      if (parsed.kind === 'effect-main') {
+        const eq = parsed.info.slots.find((s) => s.type === 0x04)
+        const drc = parsed.info.slots.find((s) => s.type === 0x02)
+        const butter = parsed.info.slots.find((s) => s.type === 0x6f)
+        if (eq) setEqSlot(eq.slot)
+        if (drc) setDrcSlot(drc.slot)
+        if (butter) setButterSlot(butter.slot)
+      }
+      pushLog({ direction: 'info', label: `parsed ${summarizeParsedNotify(parsed)}` })
+    },
+    [pushLog],
+  )
 
   const statusLabel = useMemo(() => {
     switch (phase) {
@@ -111,14 +219,40 @@ export default function App() {
     }
   }, [phase])
 
+  const runPostAuthProbes = async (ble: Hy5348BleSession) => {
+    const probes: Array<{ frame: Uint8Array; opcode: number; label: string }> = [
+      { frame: buildAskSystemControl(SystemControlType.MainInfo), opcode: SystemControlType.MainInfo, label: 'sys-01' },
+      { frame: buildAskEffectMainInfo(), opcode: Opcode.EffectMainInfo, label: 'effects-80' },
+      { frame: buildAskRgbConfig(), opcode: Opcode.RgbConfig, label: 'rgb-f5' },
+      // Safe app-mode read (EF), not a mutating F0 func-control write.
+      { frame: buildAskFirmwareAppMode(), opcode: Opcode.FirmwareAppMode, label: 'app-mode-ef' },
+    ]
+
+    const results: string[] = []
+    for (const probe of probes) {
+      const pending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probe.opcode, 1500)
+      await ble.write(probe.frame, `post-auth probe ${probe.label}`)
+      const rx = await pending
+      if (!rx) {
+        results.push(`${probe.label}:timeout`)
+        pushLog({ direction: 'info', label: `probe ${probe.label} timed out` })
+        continue
+      }
+      // onNotify already parses into UI state; summarize here for the probe line.
+      results.push(`${probe.label}:${parseNotify(rx).kind}`)
+    }
+    setProbeLabel(results.join(' · '))
+  }
+
   const connect = async () => {
     setError(null)
+    setProbeLabel(null)
     setPhase('requesting')
 
     const next = new Hy5348BleSession({
       onLog: pushLog,
-      onNotify: () => {
-        // Auth / command parsers handled via session.waitForNotify + UI log.
+      onNotify: (bytes) => {
+        ingestNotify(bytes)
       },
       onDeviceInfo: (info) => {
         const label = [info.buildDate, info.buildTime, info.firmwareTag].filter(Boolean).join(' · ')
@@ -131,6 +265,7 @@ export default function App() {
         setSession(null)
         setFirmwareLabel(null)
         setAuthLabel(null)
+        setProbeLabel(null)
         pushLog({ direction: 'info', label: 'Disconnected' })
       },
     })
@@ -156,14 +291,7 @@ export default function App() {
             verified.reason ? ` (${verified.reason})` : ''
           }`,
         )
-        // Post-auth probes used by the vendor app after handshake.
-        for (const frame of [
-          ...buildAskSystemControlAll().slice(0, 1),
-          buildAskEffectMainInfo(),
-          buildAskRgbConfig(),
-        ]) {
-          await next.write(frame, `post-auth probe 0x${frame[1]!.toString(16)}`)
-        }
+        await runPostAuthProbes(next)
       } else {
         setAuthLabel('notSupported / timeout')
       }
@@ -244,6 +372,23 @@ export default function App() {
         {error ? <p className="error">{error}</p> : null}
         {firmwareLabel ? <p className="gatt">Firmware {firmwareLabel}</p> : null}
         {authLabel ? <p className="gatt">Auth {authLabel}</p> : null}
+        {probeLabel ? <p className="gatt">Probe {probeLabel}</p> : null}
+        {device.sysMain ? (
+          <p className="gatt">
+            Sys {device.sysMain.modeLabel} · {device.sysMain.sampleRateLabel}
+            {device.sysMain.sampleRateEnable ? '' : ' (sr off)'} · mclk{' '}
+            {device.sysMain.mclkSourceLabel}
+          </p>
+        ) : null}
+        {device.effectSlots || device.appMode !== undefined ? (
+          <p className="gatt">
+            {device.appMode !== undefined ? `AppMode 0x${device.appMode.toString(16)}` : null}
+            {device.appMode !== undefined && device.effectSlots ? ' · ' : null}
+            {device.effectSlots ? `effects ${device.effectSlots.length}` : null}
+            {' · '}
+            RGB {device.rgb.effectMode} / {device.rgb.ledCount} leds · bri {device.rgb.brightness}
+          </p>
+        ) : null}
         {gattMap ? (
           <p className="gatt">
             service <code>{gattMap.serviceUuid}</code> · write <code>{gattMap.writeUuid}</code>
@@ -760,9 +905,49 @@ export default function App() {
             <h2>Protocol log</h2>
             <p className="section-copy">
               Post-auth TX is plaintext <code>00 | opcode | payload</code> (no AES). Auth keeps{' '}
-              <code>00 EC len … 16</code>.
+              <code>00 EC len … 16</code>. Auto-probe after auth: <code>01</code> / <code>80</code>{' '}
+              / <code>F5</code> / <code>EF</code> (safe app-mode read; mutating <code>F0</code> is
+              manual only).
             </p>
+            {device.sysMain || device.effectSlots ? (
+              <div className="probe-summary">
+                {device.sysMain ? (
+                  <p>
+                    <strong>Sys 01</strong> {device.sysMain.modeLabel} · reset{' '}
+                    {device.sysMain.resetLabel} · {device.sysMain.sampleRateLabel}
+                    {device.sysMain.sampleRateEnable ? '' : ' off'} · mclk{' '}
+                    {device.sysMain.mclkSourceLabel}
+                    {device.sysMain.mclkSourceEnable ? '' : ' off'} · defaultSet=
+                    {device.sysMain.sysDefaultSet}
+                  </p>
+                ) : null}
+                {device.effectSlots ? (
+                  <p>
+                    <strong>Effects 80</strong> {device.effectSlots.length} slots · EQ{' '}
+                    <code>0x{eqSlot.toString(16)}</code> · DRC <code>0x{drcSlot.toString(16)}</code>{' '}
+                    · Butterworth <code>0x{butterSlot.toString(16)}</code>
+                  </p>
+                ) : null}
+                <p>
+                  <strong>RGB F5</strong> main={device.rgb.mainEnabled ? 'on' : 'off'} extend=
+                  {device.rgb.extendEnabled ? 'on' : 'off'} fx={device.rgb.effectMode} leds=
+                  {device.rgb.ledCount} bri={device.rgb.brightness}/{device.rgb.extendBrightness} speed=
+                  {device.rgb.speed}
+                </p>
+              </div>
+            ) : null}
             <div className="field-row">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!session || phase !== 'ready'}
+                onClick={() => {
+                  if (!session) return
+                  void runPostAuthProbes(session)
+                }}
+              >
+                Re-probe 01/80/F5/EF
+              </button>
               <button
                 type="button"
                 className="btn ghost"
@@ -785,6 +970,20 @@ export default function App() {
                 }
               >
                 Ask device resource
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskSystemControl(0x01), 'ask-sys-01')}
+              >
+                Ask status 01
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
+              >
+                Ask RGB F5
               </button>
             </div>
             <div className="field-row">

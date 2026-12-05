@@ -118,6 +118,27 @@ export interface RgbState {
   effectMode: string
 }
 
+/** Parsed `00 01` / `A5 5A 01` MainInfo (7 LE-u16 words). */
+export interface SysMainInfoSnapshot {
+  mode: number
+  modeLabel: string
+  reset: number
+  resetLabel: string
+  sampleRateEnable: boolean
+  sampleRate: number
+  sampleRateLabel: string
+  mclkSourceEnable: boolean
+  mclkSource: number
+  mclkSourceLabel: string
+  sysDefaultSet: number
+}
+
+export interface EffectSlotSnapshot {
+  slot: number
+  type: number
+  name: string
+}
+
 export interface DeviceSnapshot {
   name: string
   twsRole: TwsRole
@@ -128,6 +149,12 @@ export interface DeviceSnapshot {
   eqPointType: number
   crossover: CrossoverState
   rgb: RgbState
+  /** Last parsed sys MainInfo from opcode `01`. */
+  sysMain?: SysMainInfoSnapshot
+  /** Effect slot↔type map from opcode `80`. */
+  effectSlots?: EffectSlotSnapshot[]
+  /** Primary firmware app mode from `EF` notify (u8). */
+  appMode?: number
   rawInfo?: Record<string, unknown>
 }
 
@@ -189,6 +216,7 @@ export const RGB_EFFECT_MODES = [
   'comet',
   'fireFlicker',
   'custom0',
+  'custom7',
 ] as const
 
 export const DEFAULT_RGB: RgbState = {

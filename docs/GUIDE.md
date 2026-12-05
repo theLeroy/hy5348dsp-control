@@ -3,12 +3,12 @@
 ## Goals
 
 1. Control **TWS master/slave** from Mac.
-2. Control **full DSP** (EQ, crossover, effects) and **RGB**.
-3. Match the Android app feature surface over **Bluetooth only**.
+2. Control **DSP** (EQ, crossover, effects) and **RGB**.
+3. Match the Android app feature surface over **Bluetooth only** — no Android phone, no Windows, no USB/ACPWorkbench.
 
 ## Why not ACPWorkbench?
 
-ACPWorkbench is a closed Windows tool for **USB HID / UART**. Your board has no USB control path. The phone app uses a different BLE protocol (`MvsBle*` services inside `bp1048_bt_control`).
+ACPWorkbench is a closed Windows tool for **USB HID / UART**. The phone app uses a different BLE protocol (`MvsBle*` services inside `bp1048_bt_control`). This repo follows that BLE path.
 
 ## Architecture
 
@@ -24,59 +24,58 @@ flowchart LR
 ## Phase 0 — Environment
 
 1. macOS with Bluetooth.
-2. Chrome or Edge.
+2. Chrome, Edge, or Arc (Web Bluetooth).
 3. Node 20+ for `apps/web`.
-4. Python 3.9+ venv for `tools/` (bleak).
+4. Python 3.9+ venv for `tools/` (bleak) — optional but useful for dumps/fuzzing.
 
-## Phase 1 — Static RE (done in this repo)
+## Phase 1 — Static RE (done)
 
 From `HNYATX TOOLS_251_HY5348DSP_APP.apk`:
 
-- Identified Flutter package `bp1048_bt_control`.
+- Identified Flutter package `bp1048_bt_control` + `flutter_blue_plus`.
 - Mapped protocol services, TWS symbols, RGB modes, auth + CRC.
-- Confirmed `metaV2.json` is encrypted (`_parseEncryptedMeta`).
-- Artifacts under `research/apk/`.
+- Recovered encrypted `metaV2` keys; plaintext under `research/apk/`.
+- Blutter IL under `research/blutter_out*` — see [BLUTTER_FINDINGS.md](../research/BLUTTER_FINDINGS.md).
 
-## Phase 2 — Live GATT map (needs your board)
+## Phase 2 — Live GATT map (done 2026-12-05)
 
 1. Disconnect classic audio to the amp (recommended).
 2. Run `tools/gatt_probe.py --name HY5348`.
-3. Save `gatt_dump_*.json` (gitignored) and paste service UUID into the UI.
-4. Connect from Chrome; confirm write + notify characteristics in the Protocol log.
+3. Confirmed and locked in `apps/web/src/ble/knownServices.ts`:
+   - Control `ab00` — `ab01` read / `ab02` write / `ab03` notify
+   - Name `bb00` — `bb01`/`bb02` → `HY5348DSP`
 
-**Ask me when this dump exists** — next step is locking UUIDs in `knownServices.ts`.
+## Phase 3 — Auth + framing (done)
 
-## Phase 3 — Auth + framing
+1. Auth TX: `00 EC len <8-char challenge> <8 random> 16` → `ab02`.
+2. Auth RX: `A5 5A EC …` on `ab03` within ~1 s.
+3. Post-auth TX: plaintext `00 | opcode | payload` (no AES on the wire).
+4. Web UI runs auth on connect, then auto-probes `01` / `80` / `F5` / `EF`.
+5. Arg1 CRC: soft-warn on nibble mismatch; connect stays up when header/status/id/ts are OK.
 
-1. On connect, capture notify traffic after the experimental auth-ping.
-2. Compare frame candidates (`raw`, `crc8`, `0xA5+crc16`) against responses.
-3. Implement `DeviceAuthManager` flow once challenge bytes are known.
-4. Optionally decrypt `metaV2` once the AES key is recovered from the binary or a memory dump.
+## Phase 4 — Feature parity (in progress)
 
-## Phase 4 — Feature parity
+Wired in UI + builders (confirm live with the smoke checklist):
 
-Wire confirmed opcodes to UI actions in this order:
-
-1. TWS master / slave / clear pair
+1. TWS pairing / slave AppMode `0x14` / clear-pair style messages
 2. Music volume + mute
-3. EQ bands + crossover
-4. RGB config
-5. Amplifier / key / system settings
-6. Effect library detail editors
+3. EQ bands + Butterworth / DRC crossover
+4. RGB config (+ save-flash opcode)
+5. Still ahead: amplifier / key / system settings detail, full effect-library editors, `FA` device-settings map
 
 ## Phase 5 — Native shell (optional later)
 
-No full Xcode was available when scaffolding, so the UI is a local web app. Later options:
+UI is a local Vite app (no Xcode required). Later options once the protocol is stable:
 
-- Wrap with Tauri / Electron once the protocol is stable.
-- Or Flutter macOS / SwiftUI if Xcode is installed.
+- Wrap with Tauri / Electron
+- Or Flutter macOS / SwiftUI
 
 ## Important decisions already taken
 
 | Decision | Choice |
 |---|---|
 | Transport | BLE GATT (not ACPWorkbench) |
-| First UI | Vite + React + Web Bluetooth (works without Xcode) |
+| First UI | Vite + React + Web Bluetooth |
 | Probe tool | Python + bleak |
-| Framing | Candidate encoder until live capture confirms |
+| Framing | Auth special-cased; post-auth `00\|op\|payload` locked |
 | Repo path | `/Users/janis/Code/Git/hy5348dsp-control` |
