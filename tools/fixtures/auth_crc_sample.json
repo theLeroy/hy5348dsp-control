@@ -1,0 +1,13 @@
+{
+  "description": "Sanitized live auth sample for offline CRC assert (personal BLE address redacted).",
+  "name": "HY5348DSP",
+  "address": "<redacted>",
+  "auth_tx_hex": "00 ec 10 37 77 4f 77 43 6e 61 7a 4a a6 4b 7b a7 34 39 92 16",
+  "client_id": "7wOwCnaz",
+  "auth_result": {
+    "hex": "a5 5a ec 2e 00 20 af 3b 4a 64 5c 63 f2 c2 ce d9 c6 bd ce 7e 75 89 2f ab d4 a3 a3 f0 2d 84 ed de 4e 3c 19 f8 38 73 07 05 06 05 08 07 38 0c e4 11 01 00 16"
+  },
+  "notes": {
+    "second_rx_hex": "a5 5a ec 2e 00 20 e6 3b 09 61 27 7d dc ad f6 a7 4b 29 ec 8f 64 bd 2f ab d4 a3 a3 f0 2d 84 a9 9b 4d 3c 19 b9 05 0e 07 05 06 05 08 07 38 0c a0 54 02 00 16"
+  }
+}

@@ -1,6 +1,6 @@
 # Documentation index
 
-Mac BLE control for HNYATX **HY5348DSP** (MV Silicon **BP1048**). Start with the root [README](../README.md) for install and features; use these pages for protocol depth and live testing.
+Unofficial Mac BLE control for HNYATX **HY5348DSP** (MV Silicon **BP1048**). Start with the root [README](../README.md) for install and features; use these pages for protocol depth and live testing.
 
 | Doc | When to read it |
 |---|---|
@@ -13,8 +13,8 @@ Related research (not polished end-user docs):
 
 | Path | Contents |
 |---|---|
-| [`research/BLUTTER_FINDINGS.md`](../research/BLUTTER_FINDINGS.md) | Blutter dump summary |
-| [`research/apk/`](../research/apk/) | Extracted symbols, GATT map, decrypted metaV2 |
-| [`tools/auth_live_*.json`](../tools/) | Live auth / post-auth probe captures |
+| [`research/BLUTTER_FINDINGS.md`](../research/BLUTTER_FINDINGS.md) | High-level Blutter dump summary |
+| [`research/apk/`](../research/apk/) | Selected analysis JSON (GATT map, opcodes); APK / keys / dumps gitignored |
+| [`tools/fixtures/`](../tools/fixtures/) | Sanitized offline auth CRC sample |
 
-**Accuracy note:** prefer `LIVE_TEST.md` + recent captures over older “candidate framing” language in any leftover notes. GATT UUIDs and post-auth TX shape (`00 \| opcode \| payload`) are locked; auth Arg1 CRC soft-warns on nibble mismatch and does not abort connect.
+**Accuracy note:** prefer `LIVE_TEST.md` + recent (local) captures over older “candidate framing” language. GATT UUIDs and post-auth TX shape (`00 \| opcode \| payload`) are locked; auth Arg1 CRC soft-warns on nibble mismatch and does not abort connect.

@@ -7,7 +7,7 @@ A connected central usually stops BLE advertising, so a name scan finds nothing.
 Usage:
   cd tools
   .venv/bin/python frame_fuzzer.py
-  .venv/bin/python frame_fuzzer.py --address D8FA870B-340A-66A5-0057-2C731A4DA4EC
+  .venv/bin/python frame_fuzzer.py --address <ble-address-or-cb-uuid>
   .venv/bin/python frame_fuzzer.py --hex "a5 01 00 16"
 """
 
@@ -23,9 +23,6 @@ WRITE = "0000ab02-0000-1000-8000-00805f9b34fb"
 NOTIFY = "0000ab03-0000-1000-8000-00805f9b34fb"
 INFO = "0000ab01-0000-1000-8000-00805f9b34fb"
 NAME_A = "0000bb01-0000-1000-8000-00805f9b34fb"
-
-# Last known CoreBluetooth identifier from a successful gatt_probe on this Mac.
-DEFAULT_ADDRESS = "D8FA870B-340A-66A5-0057-2C731A4DA4EC"
 
 
 def ts() -> str:
@@ -79,7 +76,7 @@ async def resolve_device(name: str, address: str | None):
     print(
         "\nTips:\n"
         "  1) Disconnect the web app (only one BLE central can own the amp).\n"
-        "  2) Retry with --address D8FA870B-340A-66A5-0057-2C731A4DA4EC\n"
+        "  2) Retry with --address <CoreBluetooth UUID or BLE address from a prior probe>\n"
         "  3) Briefly power-cycle the amp so it advertises again."
     )
     return None
@@ -154,15 +151,13 @@ def main() -> None:
     parser.add_argument("--name", default="HY5348")
     parser.add_argument(
         "--address",
-        default=DEFAULT_ADDRESS,
-        help="CoreBluetooth UUID / BLE address (default: last known from gatt_probe)",
+        default=None,
+        help="CoreBluetooth UUID / BLE address (default: scan by --name)",
     )
-    parser.add_argument("--scan-name-only", action="store_true", help="Ignore --address; scan by name")
     parser.add_argument("--hex", default=None, help="Single custom frame as hex bytes")
     parser.add_argument("--listen", type=float, default=1.0)
     args = parser.parse_args()
-    address = None if args.scan_name_only else args.address
-    raise SystemExit(asyncio.run(run(args.name, address, args.hex, args.listen)))
+    raise SystemExit(asyncio.run(run(args.name, args.address, args.hex, args.listen)))
 
 
 if __name__ == "__main__":

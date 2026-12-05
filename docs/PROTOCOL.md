@@ -1,12 +1,11 @@
 # HY5348DSP / MV Silicon BP1048 BLE Protocol
 
-Research notes from reverse-engineering `HNYATX TOOLS_251_HY5348DSP_APP.apk`
+Research notes from reverse-engineering the vendor Android APK
 (`com.hnyatx.mv_bt_control`, Flutter package `bp1048_bt_control`).
+APK / Blutter dumps / Frida scripts are **not** redistributed in this repo.
 
-Blutter dump: `research/blutter_out/` (and copy `research/blutter_out_full/`).
-Dart 3.11.5 / snapshot `78da37fed6bf1489361a312568249f3f`.
-Primary auth IL: `asm/bp1048_bt_control/protocol/service/mvs_device_auth_protocol.dart`.
-Pool dumps: `pp.txt`, `objs.txt`.
+Dart 3.11.5 / snapshot `78da37fed6bf1489361a312568249f3f` (from private Blutter dump).
+Primary auth IL class: `mvs_device_auth_protocol.dart` (`MvsDeviceAuthProtocol`).
 
 ## Stack identity
 
@@ -16,7 +15,6 @@ Pool dumps: `pp.txt`, `objs.txt`.
 | Vendor app | Flutter + `flutter_blue_plus` (+ `win_ble` for Windows) |
 | Android id | `com.hnyatx.mv_bt_control` |
 | Observed BT name | `HY5348DSP` |
-| Observed classic MAC | `0C:DC:81:65:75:43` (A2DP headset while paired to Mac) |
 | ACPWorkbench | USB/UART only — **not** used by the phone app over BLE |
 
 ## Transport
@@ -41,8 +39,7 @@ Pool dumps: `pp.txt`, `objs.txt`.
 
 ## Device auth (blutter 2026-12-05)
 
-Source: `MvsDeviceAuthProtocol` / `DeviceAuthManager` in
-`research/blutter_out/asm/bp1048_bt_control/protocol/service/mvs_device_auth_protocol.dart`.
+Source: `MvsDeviceAuthProtocol` / `DeviceAuthManager` (private Blutter ASM).
 
 Implemented in `apps/web/src/protocol/auth.ts`; web connect calls it automatically.
 
@@ -82,10 +79,11 @@ IL evidence (`verifyAuthResponse`):
 - CRC block = `data.sublist(3, 38)` (35 bytes). IL calls
   `_calculateCrc8(block.sublist(1), block.length - 1)` (34 bytes) and logs
   `"Arg1 mismatch: "` if `(block[0] & 0xf) ≠ (crc & 0xf)` — poly **`0x07`**,
-  init 0. **Live board** (`tools/auth_live_2026-12-05.json`): Arg1 (`data[3]`)
-  equals CRC-8 of **33** bytes `data[4..36]` (exclude the final block byte);
-  full byte match `0x2E`. Web client uses that 33-byte body + nibble compare;
-  **mismatch is soft-warn only** (still `ok: true` when header/status/id/ts pass).
+  init 0. **Live board**: Arg1 (`data[3]`) equals CRC-8 of **33** bytes
+  `data[4..36]` (exclude the final block byte); full byte match `0x2E`.
+  Web client uses that 33-byte body + nibble compare; **mismatch is soft-warn
+  only** (still `ok: true` when header/status/id/ts pass). Offline fixture:
+  `tools/fixtures/auth_crc_sample.json`.
 - Device ID = `_bytesToInt64(data.sublist(19, 46))` → LE u64 at **offset 19**
 - Timestamp = `_bytesToInt32(data.sublist(23, 50))` → LE i32 at **offset 23**
 - Success log: `"Auth verification passed - Device ID: " … ", Timestamp: "`
@@ -271,7 +269,7 @@ Notify frame (full GATT): `A5 5A 80 <len> 00 <count> <type_lo type_hi>×count �
 - Requires `data[4] == 0`; `count = data[5]`
 - For index `i` in `0..count-1`: type = LE u16 at `data[6+2i]`; **slot = `0x81 + i`**
 
-##### HY5348DSP map (live capture `tools/auth_live_2026-12-05.json`)
+##### HY5348DSP map (live `00 80` notify, 2026-12-05)
 
 | Slot | Type | Name |
 |---|---|---|
@@ -363,24 +361,19 @@ Web builders: `apps/web/src/protocol/opcodes.ts`, `commands.ts`, `framing.ts`.
 
 ## metaV2.json crypto (blutter + live decrypt)
 
+High-level only — fragment/seed literals live in `apps/web/src/protocol/crypto.ts`
+(needed for config/meta helpers). Decrypted `metaV2` blobs stay gitignored.
+
 | Item | Evidence |
 |---|---|
-| Asset / URL | `assets/metaV2.json`, `https://static.oldwu.top:50002/resource/oldwudsp/app/metaV2.json` |
+| Asset / URL | `assets/metaV2.json` (also a vendor HTTPS mirror) |
 | Envelope | `{"data":"<base64 ciphertext>"}` |
 | Cipher | AES-**128-ECB**, PKCS7 (`MetaService._decryptData`, `AESMode.ecb`) |
 | Key string | Reconstruct 4 fragments → base64-decode → XOR `sha256(seed)` → XOR `0x5A` |
-| Meta fragments | `5bUKYKdWGvg` `PnKdidlvnwO` `oyCl7BVuIol` `IbtMa/DT70=` |
-| Meta seed | `rxsBVUnyQnCYyRPribjJJ8OWL2tES8FJ` |
-| Reconstructed meta key | `3w9ZeXhx5Xl79ntZr6TzCS2qJv0bLW4U` (32 chars) |
-| AES key bytes | first **16** UTF-8 bytes of that string |
-| Hash salt (integrity only) | `OldWu_DSP_Meta_Hash_Salt_2025` |
+| AES key bytes | first **16** UTF-8 bytes of the reconstructed 32-char string |
 
-Config export/import (`CryptoUtils`) uses a separate key
-(`jIke0rZIRJr`… / seed `ZZepTew7UjCcY6pFanfCxI3t6c46x4DE` →
-`iXn1vN5gBVbrLMpEBi5AGQshY1POuq0h`) with AES-SIC/CTR, IV prepended, base64.
-**Not** used on the BLE auth path.
-
-Code: `apps/web/src/protocol/crypto.ts`.
+Config export/import (`CryptoUtils`) uses a separate reconstructed key with
+AES-SIC/CTR, IV prepended, base64. **Not** used on the BLE auth path.
 
 PBKDF2 / ChaCha20 appear only as PointyCastle factory registrations — unused by
 `bp1048_bt_control` app logic.
@@ -453,7 +446,7 @@ format RGB/GRB, main/extend/rhythm LED groups, brightness, led count, …).
 
 Auth Arg1 soft-CRC is done (`verifyAuthResponse` warns on nibble mismatch, connect
 continues). Prefer the 33-byte CRC body (`data[4..36]`) over the literal IL
-34-byte slice — see `tools/auth_live_2026-12-05.json` / [LIVE_TEST.md](LIVE_TEST.md).
+34-byte slice — see `tools/assert_auth_crc.mjs` / [LIVE_TEST.md](LIVE_TEST.md).
 
 After a successful auth, use **Send raw** with post-auth shape `00 | op | payload`
 (not the auth len/trailer form).

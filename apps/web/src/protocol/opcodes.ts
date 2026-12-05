@@ -237,8 +237,8 @@ export const EffectType = {
 export type EffectType = (typeof EffectType)[keyof typeof EffectType]
 
 /**
- * HY5348DSP effect main-info (`tools/auth_live_2026-12-05.json` notify
- * `A5 5A 80 …`, count=`0x22`). Slot = `0x81 + index`.
+ * HY5348DSP effect main-info (live `00 80` notify `A5 5A 80 …`, count=`0x22`).
+ * Slot = `0x81 + index`.
  */
 export const HY5348_EFFECT_SLOT_TYPES: ReadonlyArray<{
   slot: number

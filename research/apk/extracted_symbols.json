@@ -5,7 +5,7 @@
   "chip_family": "MV Silicon BP1048",
   "connected_device_observed": {
     "name": "HY5348DSP",
-    "address": "0C:DC:81:65:75:43"
+    "address": "<redacted>"
   },
   "protocol_files": [
     "package:bp1048_bt_control/protocol/dto/mvs_adclevel_config.dart",

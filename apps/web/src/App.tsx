@@ -31,8 +31,6 @@ import {
 } from './protocol/parsers'
 import {
   BUTTERWORTH_FILTER_TYPE_LABELS,
-  DEFAULT_EQ_BANDS,
-  DEFAULT_RGB,
   EQ_FILTER_TYPE_LABELS,
   RGB_EFFECT_MODES,
   type ConnectionPhase,
@@ -42,32 +40,40 @@ import {
   type ProtocolLogEntry,
   type TwsRole,
 } from './protocol/types'
+import {
+  DEFAULT_PROFILE_ID,
+  applyProfileToDevice,
+  createDefaultProfileParams,
+  deleteProfile,
+  loadAllProfiles,
+  overwriteProfileParams,
+  renameProfile,
+  saveCurrentAsProfile,
+  snapshotFromUi,
+  type ProfileParams,
+} from './profiles'
 import './App.css'
 
 function nowId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
 }
 
-const initialDevice: DeviceSnapshot = {
-  name: 'HY5348DSP',
-  twsRole: 'unknown',
-  twsNetworking: false,
-  musicVolume: 50,
-  eqBands: DEFAULT_EQ_BANDS,
-  eqPregainDb: 0,
-  eqPointType: 0,
-  crossover: {
-    filter: 'butterworth',
-    cutFreqHz: 100,
-    filterOrder: 2,
-    filterType: 0,
-    freq1Hz: 80,
-    freq2Hz: 120,
-  },
-  rgb: DEFAULT_RGB,
+function createInitialDevice(): DeviceSnapshot {
+  const defaults = createDefaultProfileParams()
+  return {
+    name: 'HY5348DSP',
+    twsRole: 'unknown',
+    twsNetworking: false,
+    musicVolume: defaults.musicVolume,
+    eqBands: defaults.eqBands,
+    eqPregainDb: defaults.eqPregainDb,
+    eqPointType: defaults.eqPointType,
+    crossover: defaults.crossover,
+    rgb: defaults.rgb,
+  }
 }
 
-type TabId = 'tws' | 'eq' | 'xover' | 'rgb' | 'log'
+type TabId = 'tws' | 'eq' | 'xover' | 'rgb' | 'profiles' | 'log'
 
 function applyParsedNotify(
   prev: DeviceSnapshot,
@@ -154,7 +160,7 @@ export default function App() {
   const [phase, setPhase] = useState<ConnectionPhase>('idle')
   const [error, setError] = useState<string | null>(null)
   const [gattMap, setGattMap] = useState<GattMap | null>(null)
-  const [device, setDevice] = useState<DeviceSnapshot>(initialDevice)
+  const [device, setDevice] = useState<DeviceSnapshot>(() => createInitialDevice())
   const [logs, setLogs] = useState<ProtocolLogEntry[]>([])
   const [tab, setTab] = useState<TabId>('tws')
   const [extraServices, setExtraServices] = useState(
@@ -165,9 +171,21 @@ export default function App() {
   const [session, setSession] = useState<Hy5348BleSession | null>(null)
   const [authLabel, setAuthLabel] = useState<string | null>(null)
   const [probeLabel, setProbeLabel] = useState<string | null>(null)
-  const [eqSlot, setEqSlot] = useState<number>(HY5348_DEFAULT_SLOTS.eq)
-  const [drcSlot, setDrcSlot] = useState<number>(HY5348_DEFAULT_SLOTS.drc)
-  const [butterSlot, setButterSlot] = useState<number>(HY5348_DEFAULT_SLOTS.butterworth)
+  const defaultParams = useMemo(() => createDefaultProfileParams(), [])
+  const [eqSlot, setEqSlot] = useState<number>(defaultParams.eqSlot)
+  const [drcSlot, setDrcSlot] = useState<number>(defaultParams.drcSlot)
+  const [butterSlot, setButterSlot] = useState<number>(defaultParams.butterSlot)
+  const [profiles, setProfiles] = useState(() => loadAllProfiles())
+  const [selectedProfileId, setSelectedProfileId] = useState(DEFAULT_PROFILE_ID)
+  const [profileNameDraft, setProfileNameDraft] = useState('Default')
+  const [saveNameDraft, setSaveNameDraft] = useState('')
+  const [profileNote, setProfileNote] = useState<string | null>(null)
+  const [applyOnLoad, setApplyOnLoad] = useState(true)
+
+  const selectedProfile = useMemo(
+    () => profiles.find((p) => p.id === selectedProfileId) ?? profiles[0]!,
+    [profiles, selectedProfileId],
+  )
 
   const pushLog = useCallback((entry: Omit<ProtocolLogEntry, 'id' | 'at'> & { id?: string }) => {
     setLogs((prev) =>
@@ -342,17 +360,145 @@ export default function App() {
     await writeFrame(buildTwsCommand(role), `tws-${role}`)
   }
 
+  const selectProfile = (id: string) => {
+    setSelectedProfileId(id)
+    const found = profiles.find((p) => p.id === id)
+    setProfileNameDraft(found?.name ?? '')
+    setProfileNote(null)
+  }
+
+  const applyProfileFrames = async (params: ProfileParams) => {
+    await writeFrame(buildMusicVolume(params.musicVolume), `profile-vol-${params.musicVolume}`)
+    await writeFrame(
+      buildEffectWrite(
+        params.eqSlot,
+        buildEqPayload({
+          bands: params.eqBands,
+          pregainDb: params.eqPregainDb,
+          pointType: params.eqPointType,
+        }),
+      ),
+      'profile-eq',
+    )
+    await writeFrame(
+      buildEffectWrite(
+        params.drcSlot,
+        buildDrcPayload({
+          crossoverFreq1Hz: params.crossover.freq1Hz,
+          crossoverFreq2Hz: params.crossover.freq2Hz,
+        }),
+      ),
+      'profile-drc',
+    )
+    await writeFrame(
+      buildEffectWrite(
+        params.butterSlot,
+        buildButterworthPayload({
+          cutFreqHz: params.crossover.cutFreqHz,
+          filterOrder: params.crossover.filterOrder,
+          filterType: params.crossover.filterType,
+        }),
+      ),
+      'profile-butterworth',
+    )
+    await writeFrame(buildRgbPayload(params.rgb), 'profile-rgb')
+  }
+
+  const loadSelectedProfile = async () => {
+    const profile = profiles.find((p) => p.id === selectedProfileId)
+    if (!profile) return
+    const params = profile.params
+    setDevice((prev) => applyProfileToDevice(prev, params))
+    setEqSlot(params.eqSlot)
+    setDrcSlot(params.drcSlot)
+    setButterSlot(params.butterSlot)
+    pushLog({ direction: 'info', label: `Loaded profile “${profile.name}” into UI` })
+
+    const connected = phase === 'ready' && session
+    if (connected && applyOnLoad) {
+      await applyProfileFrames(params)
+      setProfileNote(`Loaded “${profile.name}” and applied to device.`)
+      pushLog({ direction: 'info', label: `Applied profile “${profile.name}” to device` })
+    } else if (connected) {
+      setProfileNote(`Loaded “${profile.name}” into UI (device apply off).`)
+    } else {
+      setProfileNote(`Loaded “${profile.name}” into UI. Connect BLE to push to the board.`)
+    }
+  }
+
+  const handleSaveProfile = () => {
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot })
+    const next = saveCurrentAsProfile(profiles, saveNameDraft, snap)
+    if (next.length === profiles.length) {
+      setProfileNote('Enter a name to save the current UI as a profile.')
+      return
+    }
+    const created = next[next.length - 1]!
+    setProfiles(next)
+    setSelectedProfileId(created.id)
+    setProfileNameDraft(created.name)
+    setSaveNameDraft('')
+    setProfileNote(`Saved “${created.name}”.`)
+    pushLog({ direction: 'info', label: `Saved profile “${created.name}”` })
+  }
+
+  const handleOverwriteProfile = () => {
+    if (selectedProfile.builtIn) {
+      setProfileNote('Default cannot be overwritten — save as a new profile instead.')
+      return
+    }
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot })
+    const next = overwriteProfileParams(profiles, selectedProfileId, snap)
+    setProfiles(next)
+    setProfileNote(`Updated “${selectedProfile.name}” with current UI.`)
+    pushLog({ direction: 'info', label: `Updated profile “${selectedProfile.name}”` })
+  }
+
+  const handleRenameProfile = () => {
+    if (selectedProfile.builtIn) {
+      setProfileNote('Default cannot be renamed.')
+      return
+    }
+    const trimmed = profileNameDraft.trim()
+    if (!trimmed) {
+      setProfileNote('Enter a non-empty name to rename.')
+      return
+    }
+    if (trimmed === selectedProfile.name) return
+    setProfiles(renameProfile(profiles, selectedProfileId, trimmed))
+    setProfileNameDraft(trimmed)
+    setProfileNote(`Renamed to “${trimmed}”.`)
+  }
+
+  const handleDeleteProfile = () => {
+    if (selectedProfile.builtIn) {
+      setProfileNote('Default cannot be deleted.')
+      return
+    }
+    const name = selectedProfile.name
+    const next = deleteProfile(profiles, selectedProfileId)
+    setProfiles(next)
+    setSelectedProfileId(DEFAULT_PROFILE_ID)
+    setProfileNameDraft('Default')
+    setProfileNote(`Deleted “${name}”.`)
+    pushLog({ direction: 'info', label: `Deleted profile “${name}”` })
+  }
+
+  const connecting =
+    phase === 'requesting' || phase === 'discovering' || phase === 'authenticating'
+
   return (
-    <div className="shell">
+    <div className="shell" data-phase={phase}>
       <div className="atmosphere" aria-hidden />
-      <header className="hero">
-        <p className="eyebrow">HNYATX · MV Silicon BP1048</p>
-        <h1>HY5348DSP</h1>
-        <p className="lede">
-          Mac control surface for TWS, volume, EQ, crossover, and RGB — post-auth frames match the
-          Android `addRequest` path (`00 | opcode | payload`).
+      <header className="masthead">
+        <div className="brand-block">
+          <h1 className="brand-mark">HY5348DSP</h1>
+          <p className="brand-sub">HNYATX · BP1048 control</p>
+        </div>
+        <p className="masthead-lede">
+          BLE control surface for TWS, EQ, crossover, RGB, and saved profiles.
         </p>
-        <div className="hero-actions">
+        <div className="connect-bar">
           {phase === 'ready' ? (
             <button type="button" className="btn ghost" onClick={() => void disconnect()}>
               Disconnect
@@ -362,7 +508,7 @@ export default function App() {
               type="button"
               className="btn primary"
               onClick={() => void connect()}
-              disabled={phase === 'requesting' || phase === 'discovering' || phase === 'authenticating'}
+              disabled={connecting}
             >
               Connect via Bluetooth
             </button>
@@ -370,67 +516,78 @@ export default function App() {
           <span className={`status status-${phase}`}>{statusLabel}</span>
         </div>
         {error ? <p className="error">{error}</p> : null}
-        {firmwareLabel ? <p className="gatt">Firmware {firmwareLabel}</p> : null}
-        {authLabel ? <p className="gatt">Auth {authLabel}</p> : null}
-        {probeLabel ? <p className="gatt">Probe {probeLabel}</p> : null}
-        {device.sysMain ? (
-          <p className="gatt">
-            Sys {device.sysMain.modeLabel} · {device.sysMain.sampleRateLabel}
-            {device.sysMain.sampleRateEnable ? '' : ' (sr off)'} · mclk{' '}
-            {device.sysMain.mclkSourceLabel}
-          </p>
-        ) : null}
-        {device.effectSlots || device.appMode !== undefined ? (
-          <p className="gatt">
-            {device.appMode !== undefined ? `AppMode 0x${device.appMode.toString(16)}` : null}
-            {device.appMode !== undefined && device.effectSlots ? ' · ' : null}
-            {device.effectSlots ? `effects ${device.effectSlots.length}` : null}
-            {' · '}
-            RGB {device.rgb.effectMode} / {device.rgb.ledCount} leds · bri {device.rgb.brightness}
-          </p>
-        ) : null}
-        {gattMap ? (
-          <p className="gatt">
-            service <code>{gattMap.serviceUuid}</code> · write <code>{gattMap.writeUuid}</code>
-            {gattMap.notifyUuid ? (
-              <>
-                {' '}
-                · notify <code>{gattMap.notifyUuid}</code>
-              </>
-            ) : null}
-          </p>
-        ) : (
+        <div className="meta-strip">
+          {firmwareLabel ? <p className="meta-line">Firmware {firmwareLabel}</p> : null}
+          {authLabel ? <p className="meta-line">Auth {authLabel}</p> : null}
+          {probeLabel ? <p className="meta-line">Probe {probeLabel}</p> : null}
+          {device.sysMain ? (
+            <p className="meta-line">
+              Sys {device.sysMain.modeLabel} · {device.sysMain.sampleRateLabel}
+              {device.sysMain.sampleRateEnable ? '' : ' (sr off)'} · mclk{' '}
+              {device.sysMain.mclkSourceLabel}
+            </p>
+          ) : null}
+          {device.effectSlots || device.appMode !== undefined ? (
+            <p className="meta-line">
+              {device.appMode !== undefined ? `AppMode 0x${device.appMode.toString(16)}` : null}
+              {device.appMode !== undefined && device.effectSlots ? ' · ' : null}
+              {device.effectSlots ? `effects ${device.effectSlots.length}` : null}
+              {' · '}
+              RGB {device.rgb.effectMode} / {device.rgb.ledCount} leds · bri {device.rgb.brightness}
+            </p>
+          ) : null}
+        </div>
+        {!gattMap ? (
           <p className="hint">
             Use Chrome or Edge. If the chooser is empty, disconnect classic audio for HY5348DSP in
-            macOS Bluetooth settings first. Paste probed service UUIDs below if discovery is sparse.
+            macOS Bluetooth settings first.
           </p>
-        )}
-        <label className="extra-services">
-          Extra services (from gatt_probe)
-          <input
-            type="text"
-            placeholder="0000fff0-0000-1000-8000-00805f9b34fb"
-            value={extraServices}
-            onChange={(e) => setExtraServices(e.target.value)}
-            disabled={phase === 'ready'}
-          />
-        </label>
+        ) : null}
+        <details className="adv-details">
+          <summary>GATT &amp; discovery</summary>
+          {gattMap ? (
+            <p className="meta-line">
+              service <code>{gattMap.serviceUuid}</code> · write <code>{gattMap.writeUuid}</code>
+              {gattMap.notifyUuid ? (
+                <>
+                  {' '}
+                  · notify <code>{gattMap.notifyUuid}</code>
+                </>
+              ) : null}
+            </p>
+          ) : (
+            <p className="hint">Paste probed service UUIDs if discovery is sparse.</p>
+          )}
+          <label className="extra-services">
+            Extra services (from gatt_probe)
+            <input
+              type="text"
+              placeholder="0000fff0-0000-1000-8000-00805f9b34fb"
+              value={extraServices}
+              onChange={(e) => setExtraServices(e.target.value)}
+              disabled={phase === 'ready'}
+            />
+          </label>
+        </details>
       </header>
 
       <nav className="tabs" aria-label="Control sections">
         {(
           [
-            ['tws', 'TWS'],
-            ['eq', 'EQ'],
-            ['xover', 'Crossover'],
-            ['rgb', 'RGB'],
-            ['log', 'Protocol'],
+            ['tws', 'TWS', false],
+            ['eq', 'EQ', false],
+            ['xover', 'Crossover', false],
+            ['rgb', 'RGB', false],
+            ['profiles', 'Profiles', false],
+            ['log', 'Protocol', true],
           ] as const
-        ).map(([id, label]) => (
+        ).map(([id, label, quiet]) => (
           <button
             key={id}
             type="button"
-            className={tab === id ? 'tab active' : 'tab'}
+            className={[tab === id ? 'tab active' : 'tab', quiet ? 'tab-quiet' : '']
+              .filter(Boolean)
+              .join(' ')}
             onClick={() => setTab(id)}
           >
             {label}
@@ -440,7 +597,7 @@ export default function App() {
 
       <main className="panel">
         {tab === 'tws' ? (
-          <section>
+          <section key="tws">
             <h2>True Wireless Stereo</h2>
             <p className="section-copy">
               Networking = <code>00 F0 FD 7E 7F</code> (MSG_BT_TWS_PAIRING). Slave play = AppMode{' '}
@@ -466,7 +623,7 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <div className="field-row" style={{ marginTop: '1rem' }}>
+            <div className="field-row">
               <button
                 type="button"
                 className="btn primary"
@@ -527,7 +684,7 @@ export default function App() {
         ) : null}
 
         {tab === 'eq' ? (
-          <section>
+          <section key="eq">
             <h2>Equalizer</h2>
             <p className="section-copy">
               Full 10-band EQ blob from <code>parseEQ</code> / encode: 53× LE-u16 after{' '}
@@ -613,7 +770,7 @@ export default function App() {
         ) : null}
 
         {tab === 'xover' ? (
-          <section>
+          <section key="xover">
             <h2>Crossover / DRC</h2>
             <p className="section-copy">
               Butterworth = 4× u16 (<code>enable, filterType, order, cutFreq</code>), type{' '}
@@ -760,7 +917,7 @@ export default function App() {
         ) : null}
 
         {tab === 'rgb' ? (
-          <section>
+          <section key="rgb">
             <h2>RGB / WS2812</h2>
             <p className="section-copy">
               Full <code>MvsRgbConfig.toBytes</code> (104-byte body): enables, lights, ledCount,
@@ -900,8 +1057,118 @@ export default function App() {
           </section>
         ) : null}
 
+        {tab === 'profiles' ? (
+          <section key="profiles" className="profiles-section">
+            <h2>Profiles</h2>
+            <p className="section-copy">
+              Snapshots of EQ, crossover/DRC, RGB, volume, and effect slots. Built-in{' '}
+              <strong>Default</strong> resets the UI to factory values and cannot be renamed or
+              deleted. User profiles persist in this browser via localStorage.
+            </p>
+            <div className="profile-groups">
+              <div className="profile-group">
+                <p className="profile-group-title">Select &amp; load</p>
+                <div className="field-row">
+                  <label>
+                    Profile
+                    <select
+                      value={selectedProfileId}
+                      onChange={(e) => selectProfile(e.target.value)}
+                    >
+                      {profiles.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.builtIn ? `${p.name} (built-in)` : p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void loadSelectedProfile()}
+                  >
+                    Load
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={selectedProfile.builtIn}
+                    onClick={handleOverwriteProfile}
+                  >
+                    Update selected
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={selectedProfile.builtIn}
+                    onClick={handleDeleteProfile}
+                  >
+                    Delete
+                  </button>
+                </div>
+                <div className="field-row">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={applyOnLoad}
+                      onChange={(e) => setApplyOnLoad(e.target.checked)}
+                    />
+                    Apply to device when BLE connected
+                  </label>
+                </div>
+              </div>
+              <div className="profile-group">
+                <p className="profile-group-title">Rename</p>
+                <div className="field-row">
+                  <label>
+                    Name
+                    <input
+                      type="text"
+                      value={profileNameDraft}
+                      onChange={(e) => setProfileNameDraft(e.target.value)}
+                      disabled={selectedProfile.builtIn}
+                      placeholder="Profile name"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={selectedProfile.builtIn}
+                    onClick={handleRenameProfile}
+                  >
+                    Rename
+                  </button>
+                </div>
+              </div>
+              <div className="profile-group">
+                <p className="profile-group-title">Save current UI</p>
+                <div className="field-row">
+                  <label>
+                    New profile name
+                    <input
+                      type="text"
+                      value={saveNameDraft}
+                      onChange={(e) => setSaveNameDraft(e.target.value)}
+                      placeholder="New profile name"
+                    />
+                  </label>
+                  <button type="button" className="btn primary" onClick={handleSaveProfile}>
+                    Save
+                  </button>
+                </div>
+              </div>
+            </div>
+            {profileNote ? <p className="profile-note">{profileNote}</p> : null}
+            <p className="hint">
+              Snapshot includes music volume, 10 EQ bands (+ pregain / point type), Butterworth +
+              DRC crossover freqs, full RGB config, and EQ/DRC/Butterworth slot ids — not TWS role
+              or connection state.
+            </p>
+          </section>
+        ) : null}
+
         {tab === 'log' ? (
-          <section>
+          <section key="log">
             <h2>Protocol log</h2>
             <p className="section-copy">
               Post-auth TX is plaintext <code>00 | opcode | payload</code> (no AES). Auth keeps{' '}
@@ -991,9 +1258,9 @@ export default function App() {
                 Custom hex frame
                 <input
                   type="text"
+                  className="hex-input"
                   value={customHex}
                   onChange={(e) => setCustomHex(e.target.value)}
-                  style={{ minWidth: '18rem' }}
                 />
               </label>
               <button

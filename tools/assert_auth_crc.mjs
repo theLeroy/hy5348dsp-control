@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Assert auth Arg1 CRC + TX shape against tools/auth_live_*.json.
+ * Assert auth Arg1 CRC + TX shape against a sanitized fixture.
  *
  * Mirrors apps/web/src/protocol/auth.ts + crc.ts (poly 0x07, 33-byte body).
  * Arg1 nibble mismatches are soft-warns (connect still succeeds).
@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const capturePath = join(root, 'tools/auth_live_2026-12-05.json')
+const capturePath = join(root, 'tools/fixtures/auth_crc_sample.json')
 
 function parseHex(hex) {
   return Uint8Array.from(

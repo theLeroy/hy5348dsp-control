@@ -30,12 +30,12 @@ flowchart LR
 
 ## Phase 1 — Static RE (done)
 
-From `HNYATX TOOLS_251_HY5348DSP_APP.apk`:
+From the vendor Android APK (`HNYATX TOOLS_251_HY5348DSP_APP.apk`, kept private):
 
 - Identified Flutter package `bp1048_bt_control` + `flutter_blue_plus`.
 - Mapped protocol services, TWS symbols, RGB modes, auth + CRC.
-- Recovered encrypted `metaV2` keys; plaintext under `research/apk/`.
-- Blutter IL under `research/blutter_out*` — see [BLUTTER_FINDINGS.md](../research/BLUTTER_FINDINGS.md).
+- Recovered encrypted `metaV2` key algorithm (keys/plaintext stay local / gitignored).
+- Blutter IL analyzed privately — high-level notes in [BLUTTER_FINDINGS.md](../research/BLUTTER_FINDINGS.md).
 
 ## Phase 2 — Live GATT map (done 2026-12-05)
 
@@ -78,4 +78,4 @@ UI is a local Vite app (no Xcode required). Later options once the protocol is s
 | First UI | Vite + React + Web Bluetooth |
 | Probe tool | Python + bleak |
 | Framing | Auth special-cased; post-auth `00\|op\|payload` locked |
-| Repo path | `/Users/janis/Code/Git/hy5348dsp-control` |
+| Publishing | Client + high-level docs; APK / dumps / keys stay private |

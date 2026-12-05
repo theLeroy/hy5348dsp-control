@@ -13,4 +13,4 @@ npm install
 npm run dev
 ```
 
-Open the URL in Chrome, Edge, or Arc (not Safari). Source layout: `src/ble/` (GATT session), `src/protocol/` (auth / opcodes / parsers), `src/App.tsx` (TWS / EQ / crossover / RGB / Protocol log).
+Open the URL in Chrome, Edge, or Arc (not Safari). Source layout: `src/ble/` (GATT session), `src/protocol/` (auth / opcodes / parsers), `src/profiles/` (named DSP/RGB snapshots in localStorage), `src/App.tsx` (TWS / EQ / crossover / RGB / Profiles / Protocol log).

@@ -4,7 +4,7 @@
 Usage:
   cd tools && .venv/bin/python gatt_probe.py
   .venv/bin/python gatt_probe.py --name HY5348DSP
-  .venv/bin/python gatt_probe.py --address 0C:DC:81:65:75:43
+  .venv/bin/python gatt_probe.py --address <ble-address-or-cb-uuid>
 
 Tip: disconnect classic Bluetooth audio to the amp if discovery hangs.
 """
