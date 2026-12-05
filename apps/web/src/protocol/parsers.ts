@@ -70,6 +70,11 @@ export type FirmwareAppModeInfo = {
   primary: number | null
 }
 
+export type FuncControlInfo = {
+  type: number
+  value: number
+}
+
 export type ParsedNotify =
   | { kind: 'sys-main'; info: SysMainInfo }
   | { kind: 'effect-main'; info: EffectMainInfo }
@@ -78,6 +83,7 @@ export type ParsedNotify =
   | { kind: 'butterworth'; slot: number; crossover: Pick<CrossoverState, 'cutFreqHz' | 'filterOrder' | 'filterType'> & { enable: boolean } }
   | { kind: 'drc'; slot: number; crossoverFreq1Hz: number; crossoverFreq2Hz: number; enable: boolean }
   | { kind: 'app-mode'; info: FirmwareAppModeInfo }
+  | { kind: 'func-control'; info: FuncControlInfo }
   | { kind: 'unknown'; opcode: number }
 
 function labelAt(labels: readonly string[], index: number): string {
@@ -184,6 +190,31 @@ export function parseFirmwareAppMode(data: Uint8Array): FirmwareAppModeInfo | nu
   return { modes, primary: modes[0] ?? null }
 }
 
+/**
+ * Func-control notify (`A5 5A F0 …`) — mirrors TX `00 F0 <type> <valLE16>`.
+ * Body after header is typically `type | val_lo | val_hi` (same layout as TX payload).
+ * Falls back to parseAllMethod words when the body is word-aligned.
+ */
+export function parseFuncControlNotify(data: Uint8Array): FuncControlInfo | null {
+  if (notifyOpcode(data) !== Opcode.FuncControl) return null
+  const body = notifyPayloadBody(data)
+  if (body.length >= 3) {
+    return {
+      type: body[0]!,
+      value: body[1]! | (body[2]! << 8),
+    }
+  }
+  const words = parseNotifyWords(data)
+  if (words.length >= 2) {
+    return { type: words[0]! & 0xff, value: words[1]! & 0xffff }
+  }
+  if (words.length >= 1) {
+    const packed = words[0]!
+    return { type: packed & 0xff, value: (packed >> 8) & 0xffff }
+  }
+  return null
+}
+
 export function parseEqFromWords(words: number[]): {
   enable: boolean
   pregainDb: number
@@ -271,6 +302,11 @@ export function parseNotify(data: Uint8Array): ParsedNotify {
     if (info) return { kind: 'app-mode', info }
   }
 
+  if (opcode === Opcode.FuncControl) {
+    const info = parseFuncControlNotify(data)
+    if (info) return { kind: 'func-control', info }
+  }
+
   if (opcode >= Opcode.EffectDetailMin && opcode <= Opcode.EffectDetailMax) {
     const words = parseNotifyWords(data)
     const known = HY5348_EFFECT_SLOT_TYPES.find((entry) => entry.slot === opcode)
@@ -320,6 +356,8 @@ export function summarizeParsedNotify(parsed: ParsedNotify): string {
       return `drc slot=0x${parsed.slot.toString(16)} xo=${parsed.crossoverFreq1Hz}/${parsed.crossoverFreq2Hz}`
     case 'app-mode':
       return `app-mode [${parsed.info.modes.map((m) => `0x${m.toString(16)}`).join(',')}]`
+    case 'func-control':
+      return `func type=0x${parsed.info.type.toString(16)} val=${parsed.info.value}`
     default:
       return `op=0x${(parsed.opcode & 0xff).toString(16)}`
   }

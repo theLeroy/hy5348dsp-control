@@ -582,6 +582,46 @@ code {
   color: var(--signal);
 }
 
+.eq-apply-note {
+  margin: 0 0 0.45rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+}
+
+.board-confirm {
+  margin: 0.35rem 0 0.75rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-inset);
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.board-confirm-pending {
+  color: var(--signal);
+  border-color: #2a5a62;
+  background: var(--signal-soft);
+}
+
+.board-confirm-confirmed {
+  color: var(--ok);
+  border-color: #3a6a4a;
+}
+
+.board-confirm-mismatch {
+  color: var(--danger);
+  border-color: #6a3038;
+}
+
+.board-confirm-unconfirmed {
+  color: var(--warn);
+  border-color: #6a4a28;
+}
+
 .eq-toolbar {
   display: flex;
   flex-wrap: wrap;

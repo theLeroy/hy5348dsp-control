@@ -69,11 +69,15 @@ export const GLOSSARY = {
   'AppMode BT': 'Set AppMode to normal Bluetooth music playback (standalone / leave TWS).',
   'MSG slave mode': 'Send the firmware TWS-slave-mode message used when configuring a slave speaker.',
   'TWS pairing': 'Send the TWS pairing message so two speakers can link as a wireless stereo pair.',
-  'Apply EQ': 'Push the full 10-band EQ blob to the selected slot and optionally re-read the board.',
-  'Apply DRC blob': 'Write the DRC parameter blob (including crossover freqs) to the selected DRC slot.',
-  'Apply Butterworth': 'Write enable/type/order/cutoff for the Butterworth crossover to its slot.',
+  'Apply EQ':
+    'Write the full EQ blob to the effect slot, ask-detail, and compare parsed bands to what was sent.',
+  'Apply DRC blob':
+    'Write DRC crossover freqs to the DRC slot, ask-detail, and confirm freq1/freq2 match.',
+  'Apply Butterworth':
+    'Write Butterworth cut/order/type, ask-detail, and confirm the board echoes the same params.',
   'Ask RGB': 'Request the current RGB config from the device (opcode F5 notify).',
-  'Apply RGB': 'Send the full RGB config body to the device (opcode F5).',
+  'Apply RGB':
+    'Send the full RGB config body (opcode F5), then ask F5 and compare — Board confirmed / mismatch / unconfirmed.',
   'Ask RGB F5': 'Probe opcode F5 — read RGB config after auth.',
   'Re-probe 01/80/F5/EF':
     'Re-run safe post-auth reads: system main (01), effect slots (80), RGB (F5), AppMode (EF).',

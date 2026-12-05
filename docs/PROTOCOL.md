@@ -193,6 +193,23 @@ Word order (`MvsSysMainInfo`):
 
 Sample-rate enum index order: HZ8000…HZ32000, HZ44100(`7`), **HZ48000(`8`)**, HZ88200…HZ192000.
 
+### Board confirm (write → ask → compare)
+
+After applying settings, the web UI read-backs and compares (timeout **1.5 s** →
+“Board unconfirmed”):
+
+| Setting | Write | Ask / wait | Compare |
+|---|---|---|---|
+| EQ | `00 <slot> FF` + 53×u16 | `00 <slot>` detail notify | enable, pregain, pointType, 10 bands |
+| DRC xo | `00 <slot> FF` + DRC blob | `00 <slot>` | enable + crossoverFreq1/2 |
+| Butterworth | `00 <slot> FF` + 4×u16 | `00 <slot>` | enable, type, order, cutFreq |
+| RGB | `00 F5` + 104-byte body | `00 F5` notify | full `MvsRgbConfig` fields |
+| Music vol | `00 F0 00 <volLE16>` | wait `A5 5A F0` MusicVol (`type=0x00`) echo | volume 0–100 |
+
+EQ live-apply verifies after the debounce settles; overlapping asks are
+**single-flight** (latest expected snapshot wins). Verify asks suppress UI
+ingest for that opcode so a late notify cannot clobber in-progress edits.
+
 ### Func control (`00 F0 <type> <val_lo> <val_hi>`)
 
 `MvsFuncControlType.off_14` wire types:
@@ -427,17 +444,18 @@ format RGB/GRB, main/extend/rhythm LED groups, brightness, led count, …).
 | `src/protocol/crypto.ts` | Key reconstruct, AES-SIC config crypto, metaV2 AES-ECB |
 | `src/protocol/opcodes.ts` | Confirmed opcode / func-control / raw-message constants |
 | `src/protocol/commands.ts` | TWS / volume / mute / RGB / effect / system builders |
-| `src/protocol/parsers.ts` | Notify parsers for `01` / `80` / `F5` / `EF` / EQ·DRC·BW |
+| `src/protocol/parsers.ts` | Notify parsers for `01` / `80` / `F5` / `EF` / `F0` / EQ·DRC·BW |
+| `src/protocol/boardConfirm.ts` | Write→ask compare helpers + single-flight confirm queue |
 | `src/protocol/framing.ts` | Auth `00\|op\|len\|…\|16` + post-auth `00\|op\|payload` |
 | `src/ble/webBluetooth.ts` | `authenticate()`, `waitForNotify()` on connect |
-| `src/App.tsx` | UI + auto-probe after auth; parsed fields in Protocol tab |
+| `src/App.tsx` | UI + auto-probe after auth; board-confirm status lines |
 
 ## Open items (need live board / UI polish)
 
 1. Web UI auto-probe `01`/`80`/`F5`/`EF` after auth — confirm on Mac Chrome that
    parsed Sys / effects / RGB / AppMode fill the Protocol summary.
-2. Apply EQ / Butterworth / DRC writes and confirm detail notifies parse back into
-   the sliders (ask-detail path).
+2. Live-confirm MusicVol: verify boards emit `A5 5A F0` MusicVol echoes after
+   `00 F0 00 <vol>` (else UI stays “unconfirmed”).
 3. TWS master/slave: pairing + AppMode `0x14` / `0x06` are wired; confirm live
    role transitions and whether `EF` reports `TwsSlavePlay`.
 4. Device-settings (`FA`) type/value map for power / presets beyond RawMessage.

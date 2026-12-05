@@ -1,6 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Hy5348BleSession } from './ble/webBluetooth'
 import {
+  BOARD_CONFIRM_TIMEOUT_MS,
+  IDLE_CONFIRM,
+  butterworthExpectedFromCrossover,
+  compareButterworth,
+  compareDrc,
+  compareEq,
+  compareRgb,
+  compareVolume,
+  confirmedStatus,
+  createSingleFlightConfirm,
+  eqExpectedFromParsed,
+  mismatchStatus,
+  pendingConfirm,
+  unconfirmedStatus,
+  type BoardConfirmKind,
+  type BoardConfirmStatus,
+  type EqExpected,
+} from './protocol/boardConfirm'
+import {
   buildAskEffectDetail,
   buildAskEffectMainInfo,
   buildAskFirmwareAppMode,
@@ -22,7 +41,13 @@ import {
   EFFECT_TYPE_HINTS,
 } from './protocol/commands'
 import { notifyOpcode } from './protocol/framing'
-import { AppMode, HY5348_DEFAULT_SLOTS, Opcode, SystemControlType } from './protocol/opcodes'
+import {
+  AppMode,
+  FuncControlType,
+  HY5348_DEFAULT_SLOTS,
+  Opcode,
+  SystemControlType,
+} from './protocol/opcodes'
 import {
   parseNotify,
   summarizeParsedNotify,
@@ -161,9 +186,26 @@ function applyParsedNotify(
         twsNetworking: role === 'slave' || prev.twsNetworking,
       }
     }
+    case 'func-control':
+      if (parsed.info.type === FuncControlType.MusicVol) {
+        return {
+          ...prev,
+          musicVolume: Math.max(0, Math.min(100, parsed.info.value)),
+        }
+      }
+      return prev
     default:
       return prev
   }
+}
+
+function BoardConfirmLine({ status }: { status: BoardConfirmStatus }) {
+  if (status.state === 'idle' || status.message === '') return null
+  return (
+    <p className={`board-confirm board-confirm-${status.state}`} role="status">
+      {status.message}
+    </p>
+  )
 }
 
 export default function App() {
@@ -193,12 +235,40 @@ export default function App() {
   const [applyOnLoad, setApplyOnLoad] = useState(true)
   const [eqViewMode, setEqViewMode] = useState<EqViewMode>(readEqViewMode)
   const [eqApplyNote, setEqApplyNote] = useState<string | null>(null)
+  const [eqConfirm, setEqConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [drcConfirm, setDrcConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [butterConfirm, setButterConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [rgbConfirm, setRgbConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [volumeConfirm, setVolumeConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
 
   const deviceRef = useRef(device)
   const eqSlotRef = useRef(eqSlot)
+  const drcSlotRef = useRef(drcSlot)
+  const butterSlotRef = useRef(butterSlot)
   const phaseRef = useRef(phase)
   const sessionRef = useRef(session)
   const eqApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const suppressIngestOpcodesRef = useRef<ReadonlySet<number>>(new Set())
+  const eqConfirmFlightRef = useRef(createSingleFlightConfirm<BoardConfirmStatus>())
+  const setConfirmForKind = useCallback((kind: BoardConfirmKind, status: BoardConfirmStatus) => {
+    switch (kind) {
+      case 'eq':
+        setEqConfirm(status)
+        break
+      case 'drc':
+        setDrcConfirm(status)
+        break
+      case 'butterworth':
+        setButterConfirm(status)
+        break
+      case 'rgb':
+        setRgbConfirm(status)
+        break
+      case 'volume':
+        setVolumeConfirm(status)
+        break
+    }
+  }, [])
 
   useEffect(() => {
     deviceRef.current = device
@@ -206,6 +276,12 @@ export default function App() {
   useEffect(() => {
     eqSlotRef.current = eqSlot
   }, [eqSlot])
+  useEffect(() => {
+    drcSlotRef.current = drcSlot
+  }, [drcSlot])
+  useEffect(() => {
+    butterSlotRef.current = butterSlot
+  }, [butterSlot])
   useEffect(() => {
     phaseRef.current = phase
   }, [phase])
@@ -246,6 +322,18 @@ export default function App() {
 
   const ingestNotify = useCallback(
     (bytes: Uint8Array) => {
+      const opcode = notifyOpcode(bytes)
+      // Skip UI merge for opcodes under active ask-detail verify (compare uses waitForNotify).
+      if (opcode != null && suppressIngestOpcodesRef.current.has(opcode)) {
+        const parsed = parseNotify(bytes)
+        if (parsed.kind !== 'unknown') {
+          pushLog({
+            direction: 'info',
+            label: `verify-rx ${summarizeParsedNotify(parsed)} (UI hold)`,
+          })
+        }
+        return
+      }
       const parsed = parseNotify(bytes)
       if (parsed.kind === 'unknown') return
       setDevice((prev) => applyParsedNotify(prev, parsed))
@@ -260,6 +348,52 @@ export default function App() {
       pushLog({ direction: 'info', label: `parsed ${summarizeParsedNotify(parsed)}` })
     },
     [pushLog],
+  )
+
+  const withSuppressedIngest = useCallback(async <T,>(opcodes: ReadonlyArray<number>, fn: () => Promise<T>): Promise<T> => {
+    const prev = suppressIngestOpcodesRef.current
+    suppressIngestOpcodesRef.current = new Set([...prev, ...opcodes])
+    try {
+      return await fn()
+    } finally {
+      const next = new Set(suppressIngestOpcodesRef.current)
+      for (const op of opcodes) next.delete(op)
+      suppressIngestOpcodesRef.current = next
+    }
+  }, [])
+
+  /** Ask effect detail and return parsed notify, or null on timeout. */
+  const askEffectDetailParsed = useCallback(
+    async (ble: Hy5348BleSession, slot: number, label: string): Promise<ParsedNotify | null> => {
+      return withSuppressedIngest([slot], async () => {
+        const pending = ble.waitForNotify(
+          (bytes) => notifyOpcode(bytes) === slot,
+          BOARD_CONFIRM_TIMEOUT_MS,
+        )
+        await ble.write(buildAskEffectDetail(slot), label)
+        const rx = await pending
+        return rx ? parseNotify(rx) : null
+      })
+    },
+    [withSuppressedIngest],
+  )
+
+  const confirmEqAgainstBoard = useCallback(
+    async (ble: Hy5348BleSession, slot: number, expected: EqExpected): Promise<BoardConfirmStatus> => {
+      setConfirmForKind('eq', pendingConfirm('eq'))
+      try {
+        const parsed = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}`)
+        if (!parsed || parsed.kind !== 'eq') {
+          return unconfirmedStatus('eq', parsed ? `unexpected ${parsed.kind}` : 'no notify')
+        }
+        const diff = compareEq(expected, eqExpectedFromParsed(parsed))
+        return diff ? mismatchStatus('eq', diff) : confirmedStatus('eq')
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        return unconfirmedStatus('eq', message)
+      }
+    },
+    [askEffectDetailParsed, setConfirmForKind],
   )
 
   const statusLabel = useMemo(() => {
@@ -338,6 +472,11 @@ export default function App() {
         setFirmwareLabel(null)
         setAuthLabel(null)
         setProbeLabel(null)
+        setEqConfirm(IDLE_CONFIRM)
+        setDrcConfirm(IDLE_CONFIRM)
+        setButterConfirm(IDLE_CONFIRM)
+        setRgbConfirm(IDLE_CONFIRM)
+        setVolumeConfirm(IDLE_CONFIRM)
         pushLog({ direction: 'info', label: 'Disconnected' })
       },
     })
@@ -414,6 +553,13 @@ export default function App() {
       const snap = options?.snapshot ?? deviceRef.current
       const slot = options?.slot ?? eqSlotRef.current
       const label = options?.label ?? 'eq-full'
+      const shouldVerify = options?.verify !== false
+      const expected: EqExpected = {
+        enable: snap.eqEnable,
+        pregainDb: snap.eqPregainDb,
+        pointType: snap.eqPointType,
+        bands: snap.eqBands,
+      }
       try {
         await ble.write(
           buildEffectWrite(
@@ -429,26 +575,189 @@ export default function App() {
         )
         setEqApplyNote(`Wrote EQ → slot 0x${slot.toString(16)}`)
         setError(null)
-        if (options?.verify !== false) {
-          await ble.write(buildAskEffectDetail(slot), `ask-effect-${slot}`)
-        }
+        if (!shouldVerify) return
+        setConfirmForKind('eq', pendingConfirm('eq'))
+        const status = await eqConfirmFlightRef.current(() =>
+          confirmEqAgainstBoard(ble, slot, expected),
+        )
+        if (status) setConfirmForKind('eq', status)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         setError(message)
         setEqApplyNote(null)
+        setConfirmForKind('eq', unconfirmedStatus('eq', message))
         pushLog({ direction: 'error', label: message })
       }
     },
-    [pushLog],
+    [confirmEqAgainstBoard, pushLog, setConfirmForKind],
   )
 
   const scheduleEqApply = useCallback(() => {
     if (eqApplyTimerRef.current) clearTimeout(eqApplyTimerRef.current)
     eqApplyTimerRef.current = setTimeout(() => {
       eqApplyTimerRef.current = null
-      void applyFullEq({ label: 'eq-live', verify: false })
+      // Verify after debounce settles; single-flight coalesces overlapping asks.
+      void applyFullEq({ label: 'eq-live', verify: true })
     }, 220)
   }, [applyFullEq])
+
+  const applyDrcBlob = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setDrcConfirm(unconfirmedStatus('drc', 'not connected'))
+      return
+    }
+    const snap = deviceRef.current
+    const slot = drcSlotRef.current
+    const expected = {
+      crossoverFreq1Hz: snap.crossover.freq1Hz,
+      crossoverFreq2Hz: snap.crossover.freq2Hz,
+      enable: true as const,
+    }
+    setDrcConfirm(pendingConfirm('drc'))
+    try {
+      await ble.write(
+        buildEffectWrite(
+          slot,
+          buildDrcPayload({
+            crossoverFreq1Hz: expected.crossoverFreq1Hz,
+            crossoverFreq2Hz: expected.crossoverFreq2Hz,
+          }),
+        ),
+        'drc-crossover',
+      )
+      const parsed = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}`)
+      if (!parsed || parsed.kind !== 'drc') {
+        setDrcConfirm(unconfirmedStatus('drc', parsed ? `unexpected ${parsed.kind}` : 'no notify'))
+        return
+      }
+      const diff = compareDrc(expected, {
+        crossoverFreq1Hz: parsed.crossoverFreq1Hz,
+        crossoverFreq2Hz: parsed.crossoverFreq2Hz,
+        enable: parsed.enable,
+      })
+      setDrcConfirm(diff ? mismatchStatus('drc', diff) : confirmedStatus('drc'))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setDrcConfirm(unconfirmedStatus('drc', message))
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [askEffectDetailParsed, pushLog])
+
+  const applyButterworth = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setButterConfirm(unconfirmedStatus('butterworth', 'not connected'))
+      return
+    }
+    const snap = deviceRef.current
+    const slot = butterSlotRef.current
+    const expected = butterworthExpectedFromCrossover(snap.crossover, true)
+    setButterConfirm(pendingConfirm('butterworth'))
+    try {
+      await ble.write(
+        buildEffectWrite(
+          slot,
+          buildButterworthPayload({
+            cutFreqHz: expected.cutFreqHz,
+            filterOrder: expected.filterOrder,
+            filterType: expected.filterType,
+          }),
+        ),
+        'butterworth',
+      )
+      const parsed = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}`)
+      if (!parsed || parsed.kind !== 'butterworth') {
+        setButterConfirm(
+          unconfirmedStatus('butterworth', parsed ? `unexpected ${parsed.kind}` : 'no notify'),
+        )
+        return
+      }
+      const diff = compareButterworth(expected, {
+        cutFreqHz: parsed.crossover.cutFreqHz,
+        filterOrder: parsed.crossover.filterOrder,
+        filterType: parsed.crossover.filterType,
+        enable: parsed.crossover.enable,
+      })
+      setButterConfirm(diff ? mismatchStatus('butterworth', diff) : confirmedStatus('butterworth'))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setButterConfirm(unconfirmedStatus('butterworth', message))
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [askEffectDetailParsed, pushLog])
+
+  const applyRgb = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setRgbConfirm(unconfirmedStatus('rgb', 'not connected'))
+      return
+    }
+    const expected = deviceRef.current.rgb
+    setRgbConfirm(pendingConfirm('rgb'))
+    try {
+      await ble.write(buildRgbPayload(expected), 'rgb-config')
+      const parsed = await withSuppressedIngest([Opcode.RgbConfig], async () => {
+        const pending = ble.waitForNotify(
+          (bytes) => notifyOpcode(bytes) === Opcode.RgbConfig,
+          BOARD_CONFIRM_TIMEOUT_MS,
+        )
+        await ble.write(buildAskRgbConfig(), 'ask-rgb')
+        const rx = await pending
+        return rx ? parseNotify(rx) : null
+      })
+      if (!parsed || parsed.kind !== 'rgb') {
+        setRgbConfirm(unconfirmedStatus('rgb', parsed ? `unexpected ${parsed.kind}` : 'no notify'))
+        return
+      }
+      const diff = compareRgb(expected, parsed.rgb)
+      setRgbConfirm(diff ? mismatchStatus('rgb', diff) : confirmedStatus('rgb'))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setRgbConfirm(unconfirmedStatus('rgb', message))
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [pushLog, withSuppressedIngest])
+
+  const applyMusicVolume = useCallback(
+    async (volume: number) => {
+      const ble = sessionRef.current
+      if (!ble || phaseRef.current !== 'ready') {
+        setVolumeConfirm(unconfirmedStatus('volume', 'not connected'))
+        return
+      }
+      const expected = Math.max(0, Math.min(100, Math.round(volume)))
+      setVolumeConfirm(pendingConfirm('volume'))
+      try {
+        // F0 is TX/RX: wait for MusicVol echo/notify after write (no separate ask opcode).
+        const parsed = await withSuppressedIngest([Opcode.FuncControl], async () => {
+          const pending = ble.waitForNotify((bytes) => {
+            if (notifyOpcode(bytes) !== Opcode.FuncControl) return false
+            const p = parseNotify(bytes)
+            return p.kind === 'func-control' && p.info.type === FuncControlType.MusicVol
+          }, BOARD_CONFIRM_TIMEOUT_MS)
+          await ble.write(buildMusicVolume(expected), `music-vol-${expected}`)
+          const rx = await pending
+          return rx ? parseNotify(rx) : null
+        })
+        if (!parsed || parsed.kind !== 'func-control') {
+          setVolumeConfirm(unconfirmedStatus('volume', 'no F0 MusicVol notify'))
+          return
+        }
+        const diff = compareVolume(expected, parsed.info.value)
+        setVolumeConfirm(diff ? mismatchStatus('volume', diff) : confirmedStatus('volume'))
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        setError(message)
+        setVolumeConfirm(unconfirmedStatus('volume', message))
+        pushLog({ direction: 'error', label: message })
+      }
+    },
+    [pushLog, withSuppressedIngest],
+  )
 
   const updateBand = (index: number, patch: Partial<EqBand>) => {
     setDevice((prev) => {
@@ -509,7 +818,7 @@ export default function App() {
       eqApplyTimerRef.current = null
     }
     if (sessionRef.current && phaseRef.current === 'ready') {
-      void applyFullEq({ label: 'eq-reset', verify: false, snapshot })
+      void applyFullEq({ label: 'eq-reset', verify: true, snapshot })
     } else {
       setEqApplyNote('Reset to default EQ')
     }
@@ -877,11 +1186,12 @@ export default function App() {
                   value={device.musicVolume}
                   onChange={(next) => setDevice((d) => ({ ...d, musicVolume: next }))}
                   onCommit={(next) => {
-                    void writeFrame(buildMusicVolume(next), `music-vol-${next}`)
+                    void applyMusicVolume(next)
                   }}
                 />
               </label>
             </div>
+            <BoardConfirmLine status={volumeConfirm} />
           </section>
         ) : null}
 
@@ -895,8 +1205,9 @@ export default function App() {
               <Abbr term="Pregain">pregain</Abbr> changes (debounced) to slot{' '}
               <code>0x{eqSlot.toString(16)}</code> as <code>00 {eqSlot.toString(16)} FF</code> + 53×
               <Abbr term="LE" />-
-              <Abbr term="u16" />. Use <strong title={tip('Apply EQ')}>Apply EQ</strong> to push
-              immediately and re-read the board. Wire type{' '}
+              <Abbr term="u16" />. After each settled write the UI asks detail and compares
+              (single-flight). Use <strong title={tip('Apply EQ')}>Apply EQ</strong> to push
+              immediately and confirm. Wire type{' '}
               <code>0x{EFFECT_TYPE_HINTS.eq.toString(16)}</code>; default slot{' '}
               <code>0x{HY5348_DEFAULT_SLOTS.eq.toString(16)}</code>.
             </p>
@@ -982,6 +1293,7 @@ export default function App() {
               </div>
             </div>
             {eqApplyNote ? <p className="eq-apply-note">{eqApplyNote}</p> : null}
+            <BoardConfirmLine status={eqConfirm} />
             {eqViewMode === 'graph' ? (
               <EqEditor
                 bands={device.eqBands}
@@ -1102,22 +1414,13 @@ export default function App() {
                 type="button"
                 className="btn primary"
                 title={tip('Apply DRC blob')}
-                onClick={() =>
-                  void writeFrame(
-                    buildEffectWrite(
-                      drcSlot,
-                      buildDrcPayload({
-                        crossoverFreq1Hz: device.crossover.freq1Hz,
-                        crossoverFreq2Hz: device.crossover.freq2Hz,
-                      }),
-                    ),
-                    'drc-crossover',
-                  )
-                }
+                disabled={phase !== 'ready'}
+                onClick={() => void applyDrcBlob()}
               >
                 Apply DRC blob
               </button>
             </div>
+            <BoardConfirmLine status={drcConfirm} />
             <div className="field-row">
               <label title={tip('Butterworth')}>
                 Butterworth cut
@@ -1156,23 +1459,13 @@ export default function App() {
                 type="button"
                 className="btn primary"
                 title={tip('Apply Butterworth')}
-                onClick={() =>
-                  void writeFrame(
-                    buildEffectWrite(
-                      butterSlot,
-                      buildButterworthPayload({
-                        cutFreqHz: device.crossover.cutFreqHz,
-                        filterOrder: device.crossover.filterOrder,
-                        filterType: device.crossover.filterType,
-                      }),
-                    ),
-                    'butterworth',
-                  )
-                }
+                disabled={phase !== 'ready'}
+                onClick={() => void applyButterworth()}
               >
                 Apply Butterworth
               </button>
             </div>
+            <BoardConfirmLine status={butterConfirm} />
           </section>
         ) : null}
 
@@ -1311,7 +1604,8 @@ export default function App() {
                 type="button"
                 className="btn primary"
                 title={tip('Apply RGB')}
-                onClick={() => void writeFrame(buildRgbPayload(device.rgb), 'rgb-config')}
+                disabled={phase !== 'ready'}
+                onClick={() => void applyRgb()}
               >
                 Apply RGB
               </button>
@@ -1324,6 +1618,7 @@ export default function App() {
                 Save flash
               </button>
             </div>
+            <BoardConfirmLine status={rgbConfirm} />
           </section>
         ) : null}
 
