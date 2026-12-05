@@ -19,6 +19,22 @@ Unofficial Mac **Web Bluetooth** client for the **HNYATX HY5348DSP** amplifier b
 | Protocol TX/RX log + raw send | Working |
 | Full Android feature parity | In progress |
 
+## Screenshots
+
+Ableton-dark Web Bluetooth UI (Chrome / Edge / Arc). Captured disconnected — connect when your board is powered.
+
+![EQ graph view](docs/images/eq-graph.png)
+
+*10-band EQ graph with drag nodes, knobs, and Graph / Sliders toggle.*
+
+![RGB LED preview](docs/images/rgb-preview.png)
+
+*RGB / WS2812 config with live main + extend LED strip preview.*
+
+![Crossover visualization](docs/images/crossover-viz.png)
+
+*Butterworth + DRC crossover visualization with drag markers.*
+
 ## What's included vs excluded
 
 **Published in this repo**
