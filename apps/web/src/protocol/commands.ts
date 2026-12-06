@@ -560,6 +560,54 @@ export function buildEffectSaveFlash(): Uint8Array {
   return frameTx00OpcodePayload(Opcode.EffectSaveFlash)
 }
 
+/**
+ * Stock BLE request queue gaps ~30 ms (`BluetoothStateNotifier._processQueue`).
+ * Extra margin so the last RAM effect write is committed before `00 FD` copies it.
+ */
+export const EFFECT_FLASH_PRE_SETTLE_MS = 120
+
+/**
+ * MV SPI flash path erases/writes a 4 KB sector with multi-tick delays.
+ * Wait after `00 FD` so a quick power-cycle does not cut the commit short.
+ */
+export const EFFECT_FLASH_POST_SETTLE_MS = 250
+
+export function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+export type EffectFlashWriter = (bytes: Uint8Array, label: string) => Promise<void>
+
+export type EffectFlashResult =
+  | { ok: true }
+  | { ok: false; error: string }
+
+/**
+ * Send EffectSaveFlash (`00 FD`) with pre/post settle.
+ *
+ * Stock `saveParamsToFlash` only queues `00 FD` — it does **not** rewrite slots.
+ * Callers must write desired EQ/DRC/Butterworth (etc.) to RAM first and prefer
+ * aborting when board confirm failed, otherwise flash may snapshot stale/zero state.
+ *
+ * No flash ack is defined in the BLE opcode map (TX-only); GATT write success
+ * plus post-settle is the best signal we have.
+ */
+export async function persistEffectsToFlash(
+  write: EffectFlashWriter,
+  label = 'effect-save-fd',
+): Promise<EffectFlashResult> {
+  try {
+    await delayMs(EFFECT_FLASH_PRE_SETTLE_MS)
+    await write(buildEffectSaveFlash(), label)
+    await delayMs(EFFECT_FLASH_POST_SETTLE_MS)
+    return { ok: true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
 /** Hint labels for UI — wire type ids, not BLE slots. */
 export const EFFECT_TYPE_HINTS = {
   eq: EffectType.EQ,

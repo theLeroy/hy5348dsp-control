@@ -55,7 +55,20 @@ export const GLOSSARY = {
   Protocol:
     'Wire protocol log — raw TX/RX frames, opcode probes, and parsed device status for debugging.',
   Profiles:
-    'Saved snapshots of EQ, crossover/DRC, RGB, volume, and slot ids you can load back into the UI or device.',
+    'Saved snapshots of EQ, crossover/DRC, RGB, volume, and slot ids. Names live in browser localStorage; board flash only stores the current DSP/RGB bank (no named profile slots on device).',
+  RAM: 'Board working memory — effect/RGB writes take effect live but are lost on power-off unless you also flash.',
+  'Load profile':
+    'Load the selected profile into the UI. With “Apply to device” on and BLE connected, also writes volume, EQ, DRC, Butterworth (DacLR + DacX), and RGB to board RAM (no flash).',
+  'Apply + flash profile':
+    'Two-click confirm. Loads the selected profile into the UI, writes those params to board RAM, then EffectSaveFlash (00 FD) + RgbSaveFlash (F4). Board keeps current DSP/RGB state — not the profile name.',
+  'Update selected profile':
+    'Overwrite the selected user profile in localStorage with the current UI snapshot. Does not write the board.',
+  'Update + flash profile':
+    'Two-click confirm. Overwrite the selected user profile locally, then write the current UI to board RAM and flash (00 FD + RGB F4).',
+  'Save profile local':
+    'Save the current UI as a new named profile in this browser only (localStorage). Does not write the board.',
+  'Save profile local + board':
+    'Two-click confirm. Save a new named profile in localStorage, write those params to board RAM, then EffectSaveFlash (00 FD) + RgbSaveFlash (F4) so settings survive power-off.',
   Crossover:
     'Splits audio into frequency bands (Butterworth filter and/or DRC crossover freqs) for multi-way speakers.',
   'EQ slot':
@@ -69,14 +82,14 @@ export const GLOSSARY = {
   'Save sub':
     'Write DacX Butterworth (0x9B) from the Sub controls to board RAM and confirm. Does not change DacLR satellite filter.',
   'Save sub to flash':
-    'Save sub (DacX) to RAM, then send 00 FD so the sub crossover survives power-off.',
+    'Save sub (DacX) to RAM and confirm, settle, then send 00 FD. Aborts without flashing if RAM confirm fails.',
   'Main HW mode': 'Main LED hardware mode index — selects how the LED driver interprets the RGB config.',
   Rhythm: 'Rhythm sync — LEDs react to audio energy when enabled on the board.',
   'Save flash': 'Write the current RGB config into device flash so it survives power cycles.',
   'Ask APP_MODE': 'Read the firmware AppMode value (opcode EF) without changing it.',
   'AppMode BT': 'Set AppMode to normal Bluetooth music playback (standalone / leave TWS).',
   'Save Bluetooth mode to flash':
-    'Re-assert AppMode for the selected TWS role (BtAudioPlay 0x06, or TwsSlavePlay 0x14 if slave), then send 00 FD (EffectSaveFlash) so EQ/DRC/Butterworth and other effect RAM survive power-off. Same flash opcode as EQ/crossover Save to flash.',
+    'Re-assert AppMode for the selected TWS role (BtAudioPlay 0x06, or TwsSlavePlay 0x14 if slave), settle, then send 00 FD (EffectSaveFlash) so current effect RAM survives power-off. Same shared flash helper as EQ/crossover.',
   'MSG slave mode': 'Send the firmware TWS-slave-mode message used when configuring a slave speaker.',
   'Force L+R full':
     'Read Sys DAC0 (00 09) + DAC1 (00 0A), patch enable=AllEnable, mute=AllUnMute, left/right volume=0 dB (Q312), write back, set music vol 100 and AppMode BT. Fixes LeftMute / RightEnable / zero L gain — the only protocol path that can silence left alone. Does not change PGA line enables or flash.',
@@ -88,15 +101,17 @@ export const GLOSSARY = {
   Save:
     'Write the full EQ blob to Music Pre EQ (0x93) plus DacLR Pre/Out (0x94/0x95), ask-detail, and compare. RAM only — no reboot/flash required to hear. Stock pointType is 4.',
   'Save to flash':
-    'Send 00 FD (EffectSaveFlash) so current EQ/DRC/Butterworth/effect RAM survives power cycles. Separate from Save (which only updates board RAM).',
+    'Rewrite current settings to board RAM when needed, settle, then send 00 FD (EffectSaveFlash) so EQ/DRC/Butterworth/effect RAM survives power cycles. Separate from Save (RAM only). Aborts if RAM confirm fails — otherwise flash can snapshot stale state.',
   'Save crossover':
     'Write DRC freqs (read-modify-write on 0x91) + DacLR Butterworth (0x9A) + DacX sub Butterworth (0x9B) to board RAM, then confirm. Filter on / Sub filter control enable (off = bypass). DacLR Low Pass at a low cut silences sats/mids — use Off for full-range or High Pass for 2.1 sats. Does not persist across power-off.',
   'Save crossover to flash':
-    'First Save crossover to board RAM (DRC + Butterworth), then send 00 FD (EffectSaveFlash) so those effect params survive power cycles. Same flash opcode as EQ Save to flash.',
+    'First Save crossover to board RAM (DRC + DacLR/DacX Butterworth) and confirm, settle, then send 00 FD (EffectSaveFlash). Aborts without flashing if RAM confirm fails. Same flash helper as EQ / profile board flash.',
   'Apply DRC blob':
     'Read the live DacLR:Drc blob (0x91), patch only crossoverFreq1/2, write it back, then confirm. Does not rebuild compressor thresholds/ratios/pregains. Prefer Save crossover to write DRC + DacLR/DacX Butterworth together. DRC freqs are multi-band compressor splits — not L vs R speaker routing.',
   'Apply Butterworth':
     'Write only Butterworth cut/order/type/enable (from Filter on), ask-detail, and confirm. Prefer Save crossover for a full write.',
+  'Fetch from board':
+    'Re-read DacLR Butterworth (0x9A), DRC crossover freqs (0x91), and DacX Butterworth (0x9B) from the board and merge into the Crossover UI / viz — same detail asks as post-connect sync, without reconnecting.',
   'Reset crossover':
     'Restore safe passthrough crossover defaults in the UI and immediately write Butterworth (enable=0) + DRC freqs to the board when connected — restores audio after a bad Save.',
   'Reset all':

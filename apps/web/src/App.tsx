@@ -29,7 +29,6 @@ import {
   buildAppMode,
   buildButterworthPayload,
   buildDrcPayload,
-  buildEffectSaveFlash,
   buildEffectWrite,
   buildEqPayload,
   buildMusicToneStep,
@@ -41,9 +40,12 @@ import {
   buildTwsCommand,
   buildTwsPairing,
   buildTwsSlaveModeMessage,
+  delayMs,
   patchDacLrFullUnmute,
   patchDrcCrossoverFreqs,
+  persistEffectsToFlash,
   EFFECT_TYPE_HINTS,
+  EFFECT_FLASH_PRE_SETTLE_MS,
 } from './protocol/commands'
 import { notifyOpcode } from './protocol/framing'
 import {
@@ -87,6 +89,7 @@ import {
   type TwsRole,
 } from './protocol/types'
 import { Abbr } from './ui/Abbr'
+import { BoardSyncActions } from './ui/BoardSyncActions'
 import { tip } from './ui/glossary'
 import { ModValueInput } from './ui/ModValueInput'
 import {
@@ -105,6 +108,11 @@ import './App.css'
 
 function nowId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+}
+
+/** Status notes from Sub (DacX) save/flash — shown under the Sub action strip. */
+function isSubXoverApplyNote(note: string): boolean {
+  return /^(?:Sub\b|Saving (?:2\.1 )?sub\b|Connect BLE to save sub\b)/i.test(note)
 }
 
 /**
@@ -142,6 +150,9 @@ function createInitialDevice(): DeviceSnapshot {
 }
 
 type TabId = 'tws' | 'eq' | 'xover' | 'rgb' | 'profiles' | 'log'
+
+/** Two-step arm target for sticky profile → board flash actions. */
+type ProfileFlashAction = 'save-local-board' | 'update-board' | 'apply-flash'
 
 function applyParsedNotify(
   prev: DeviceSnapshot,
@@ -314,10 +325,13 @@ export default function App() {
   const [saveNameDraft, setSaveNameDraft] = useState('')
   const [profileNote, setProfileNote] = useState<string | null>(null)
   const [applyOnLoad, setApplyOnLoad] = useState(true)
+  /** In-UI arm for profile → board flash (Save/Update/Apply + flash). */
+  const [profileFlashArmed, setProfileFlashArmed] = useState<ProfileFlashAction | null>(null)
   const [eqViewMode, setEqViewMode] = useState<EqViewMode>(readEqViewMode)
   const [eqApplyNote, setEqApplyNote] = useState<string | null>(null)
   const [musicTone, setMusicTone] = useState({ bass: 7, mid: 7, treble: 7 })
   const [xoverApplyNote, setXoverApplyNote] = useState<string | null>(null)
+  const [xoverFetchBusy, setXoverFetchBusy] = useState(false)
   const [twsFlashNote, setTwsFlashNote] = useState<string | null>(null)
   const [resetNote, setResetNote] = useState<string | null>(null)
   /** In-UI arm for header Reset — avoids blocked `window.confirm` dialogs. */
@@ -338,7 +352,13 @@ export default function App() {
   const phaseRef = useRef(phase)
   const sessionRef = useRef(session)
   const resetArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const profileFlashArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const suppressIngestOpcodesRef = useRef<ReadonlySet<number>>(new Set())
+  /**
+   * After Load / Apply / Reset profile → UI, keep board notify merges from
+   * overwriting EQ/XO/RGB/volume until the next connect probe (or an explicit Ask).
+   */
+  const profileUiHoldRef = useRef(false)
   const eqConfirmFlightRef = useRef(createSingleFlightConfirm<BoardConfirmStatus>())
   const setConfirmForKind = useCallback((kind: BoardConfirmKind, status: BoardConfirmStatus) => {
     switch (kind) {
@@ -410,6 +430,10 @@ export default function App() {
     )
   }, [])
 
+  const releaseProfileUiHold = useCallback(() => {
+    profileUiHoldRef.current = false
+  }, [])
+
   const ingestNotify = useCallback(
     (bytes: Uint8Array) => {
       const opcode = notifyOpcode(bytes)
@@ -426,6 +450,33 @@ export default function App() {
       }
       const parsed = parseNotify(bytes)
       if (parsed.kind === 'unknown') return
+
+      // Profile Load/Apply owns EQ/XO/RGB/volume UI until next connect probe.
+      if (profileUiHoldRef.current) {
+        const profileCovered =
+          parsed.kind === 'eq' ||
+          parsed.kind === 'rgb' ||
+          parsed.kind === 'butterworth' ||
+          parsed.kind === 'drc' ||
+          (parsed.kind === 'func-control' && parsed.info.type === FuncControlType.MusicVol)
+        if (profileCovered) {
+          pushLog({
+            direction: 'info',
+            label: `profile-hold ${summarizeParsedNotify(parsed)} (UI kept)`,
+          })
+          return
+        }
+        if (parsed.kind === 'effect-main') {
+          // Keep slot list for diagnostics, but do not steal profile slot selections.
+          setDevice((prev) => applyParsedNotify(prev, parsed))
+          pushLog({
+            direction: 'info',
+            label: `profile-hold ${summarizeParsedNotify(parsed)} (slots kept)`,
+          })
+          return
+        }
+      }
+
       setDevice((prev) => applyParsedNotify(prev, parsed))
       if (parsed.kind === 'effect-main') {
         // Prefer Music Pre EQ / DacLR DRC / DacLR Butterworth over Dynamic EQ / DacX.
@@ -508,6 +559,8 @@ export default function App() {
    * applyParsedNotify so the UI does not depend on onNotify race alone.
    */
   const runPostAuthProbes = async (ble: Hy5348BleSession) => {
+    // Connect probe is authoritative for board → UI; clear any profile hold.
+    profileUiHoldRef.current = false
     setProbeLabel('Fetching board state…')
     const results: string[] = []
 
@@ -660,6 +713,8 @@ export default function App() {
         setVolumeConfirm(IDLE_CONFIRM)
         setResetNote(null)
         setResetArmed(false)
+        setProfileFlashArmed(null)
+        profileUiHoldRef.current = false
         setDevice((d) => ({
           ...d,
           twsRole: 'unknown',
@@ -671,6 +726,10 @@ export default function App() {
         if (resetArmTimerRef.current != null) {
           clearTimeout(resetArmTimerRef.current)
           resetArmTimerRef.current = null
+        }
+        if (profileFlashArmTimerRef.current != null) {
+          clearTimeout(profileFlashArmTimerRef.current)
+          profileFlashArmTimerRef.current = null
         }
         pushLog({ direction: 'info', label: 'Disconnected' })
       },
@@ -1162,12 +1221,27 @@ export default function App() {
     setXoverApplyNote('Saving sub to RAM, then flash (00 FD)…')
     try {
       const ramOk = await saveSubCrossover()
-      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-sub')
-      setXoverApplyNote(
-        ramOk
-          ? 'Sub (DacX) saved to flash (00 FD). Survives power-off.'
-          : 'Flash command sent (00 FD), but sub RAM confirm had issues.',
+      if (!ramOk) {
+        setXoverApplyNote(
+          'Sub flash aborted — DacX RAM confirm failed. Fix board confirm, then retry Save to flash.',
+        )
+        pushLog({
+          direction: 'error',
+          label: 'Save sub to flash aborted — RAM confirm failed (no 00 FD sent)',
+        })
+        return
+      }
+      const flash = await persistEffectsToFlash(
+        (bytes, label) => ble.write(bytes, label),
+        'effect-save-fd-sub',
       )
+      if (!flash.ok) {
+        setXoverApplyNote(`Sub flash failed: ${flash.error}`)
+        setError(flash.error)
+        pushLog({ direction: 'error', label: `Sub EffectSaveFlash failed: ${flash.error}` })
+        return
+      }
+      setXoverApplyNote('Sub (DacX) saved to flash (00 FD). Survives power-off.')
       pushLog({
         direction: 'info',
         label: 'Save sub crossover to flash → DacX Butterworth + EffectSaveFlash (00 FD)',
@@ -1191,15 +1265,32 @@ export default function App() {
     setXoverApplyNote('Saving crossover to RAM, then flash (00 FD)…')
     try {
       const ramOk = await saveCrossover()
-      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-xover')
+      if (!ramOk) {
+        setXoverApplyNote(
+          'Crossover flash aborted — RAM confirm failed (DRC / DacLR / DacX). Fix status below, then retry.',
+        )
+        pushLog({
+          direction: 'error',
+          label: 'Save crossover to flash aborted — RAM confirm failed (no 00 FD sent)',
+        })
+        return
+      }
+      const flash = await persistEffectsToFlash(
+        (bytes, label) => ble.write(bytes, label),
+        'effect-save-fd-xover',
+      )
+      if (!flash.ok) {
+        setXoverApplyNote(`Crossover flash failed: ${flash.error}`)
+        setError(flash.error)
+        pushLog({ direction: 'error', label: `Crossover EffectSaveFlash failed: ${flash.error}` })
+        return
+      }
       setXoverApplyNote(
-        ramOk
-          ? 'Crossover saved to flash (00 FD). Survives power-off. Reboot to verify if you want.'
-          : 'Flash command sent (00 FD), but RAM confirm had issues — check DRC/Butterworth status.',
+        'Crossover saved to flash (00 FD). Survives power-off. Reboot to verify if you want.',
       )
       pushLog({
         direction: 'info',
-        label: 'Save crossover to flash → RAM write + EffectSaveFlash (00 FD)',
+        label: 'Save crossover to flash → RAM write + settle + EffectSaveFlash (00 FD)',
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -1208,6 +1299,145 @@ export default function App() {
       pushLog({ direction: 'error', label: message })
     }
   }, [pushLog, saveCrossover])
+
+  /**
+   * Re-read DRC + DacLR/DacX Butterworth from the board into crossover UI
+   * (same slots / ask-detail path as post-connect probe).
+   */
+  const fetchCrossoverFromBoard = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote('Connect BLE to fetch crossover from the board.')
+      return
+    }
+    setError(null)
+    setXoverFetchBusy(true)
+    setXoverApplyNote('Fetching crossover from board (DRC + DacLR + DacX)…')
+    try {
+      const detailAsks: ReadonlyArray<{
+        slot: number
+        label: string
+        expect: 'drc' | 'butterworth'
+      }> = [
+        {
+          slot: drcSlotRef.current,
+          label: `drc-0x${drcSlotRef.current.toString(16)}`,
+          expect: 'drc',
+        },
+        {
+          slot: butterSlotRef.current,
+          label: `butter-0x${butterSlotRef.current.toString(16)}`,
+          expect: 'butterworth',
+        },
+        {
+          slot: butterSlotXRef.current,
+          label: `butterX-0x${butterSlotXRef.current.toString(16)}`,
+          expect: 'butterworth',
+        },
+      ]
+
+      let snap = deviceRef.current
+      const results: string[] = []
+      let okCount = 0
+
+      for (const detail of detailAsks) {
+        const parsed = await askEffectDetailParsed(
+          ble,
+          detail.slot,
+          `fetch-xo-${detail.label}`,
+        )
+        if (!parsed) {
+          results.push(`${detail.label}:timeout`)
+          continue
+        }
+        if (parsed.kind !== detail.expect) {
+          results.push(`${detail.label}:unexpected ${parsed.kind}`)
+          continue
+        }
+        snap = applyParsedNotify(snap, parsed)
+        results.push(`${detail.label}:ok`)
+        okCount += 1
+      }
+
+      deviceRef.current = snap
+      setDevice(snap)
+      setDrcConfirm(IDLE_CONFIRM)
+      setButterConfirm(IDLE_CONFIRM)
+      setButterXConfirm(IDLE_CONFIRM)
+
+      const summary = results.join(' · ')
+      const xo = snap.crossover
+      if (okCount === 0) {
+        setXoverApplyNote(`Fetch from board failed: ${summary}`)
+        pushLog({ direction: 'error', label: `Crossover fetch failed (${summary})` })
+        return
+      }
+      const dacLr =
+        xo.filter === 'off' ? 'DacLR off' : `DacLR cut ${xo.cutFreqHz} Hz`
+      const dacX =
+        xo.subFilter === 'off' ? 'DacX off' : `DacX cut ${xo.subCutFreqHz} Hz`
+      const base = `Fetched from board: DRC ${xo.freq1Hz}/${xo.freq2Hz} Hz · ${dacLr} · ${dacX}`
+      setXoverApplyNote(
+        okCount === detailAsks.length ? base : `${base} — partial (${summary})`,
+      )
+      pushLog({
+        direction: 'info',
+        label: `Crossover fetched → UI (${summary})`,
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setXoverApplyNote(`Fetch from board failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    } finally {
+      setXoverFetchBusy(false)
+    }
+  }, [askEffectDetailParsed, pushLog])
+
+  /**
+   * Rewrite current Music Pre EQ to RAM, then EffectSaveFlash so EQ (and any
+   * other effect RAM already on the board) survives power-off.
+   */
+  const saveEqToFlash = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setEqApplyNote('Connect BLE to save EQ to flash.')
+      return
+    }
+    setError(null)
+    setEqApplyNote('Saving EQ to RAM, then flash (00 FD)…')
+    try {
+      const ramOk = await applyFullEq({ label: 'eq-before-flash', verify: true })
+      if (!ramOk) {
+        setEqApplyNote('EQ flash aborted — RAM write failed. Retry Save, then Save to flash.')
+        pushLog({
+          direction: 'error',
+          label: 'Save EQ to flash aborted — RAM write failed (no 00 FD sent)',
+        })
+        return
+      }
+      const flash = await persistEffectsToFlash(
+        (bytes, label) => ble.write(bytes, label),
+        'effect-save-fd-eq',
+      )
+      if (!flash.ok) {
+        setEqApplyNote(`EQ flash failed: ${flash.error}`)
+        setError(flash.error)
+        pushLog({ direction: 'error', label: `EQ EffectSaveFlash failed: ${flash.error}` })
+        return
+      }
+      setEqApplyNote('EQ saved to flash (00 FD). Survives power-off.')
+      pushLog({
+        direction: 'info',
+        label: 'Save EQ to flash → Music Pre EQ RAM + settle + EffectSaveFlash (00 FD)',
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setEqApplyNote(`EQ flash save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [applyFullEq, pushLog])
 
   const applyRgb = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
@@ -1630,6 +1860,32 @@ export default function App() {
   }, [])
 
   /**
+   * Push profile snapshot into React UI state (device + effect slots).
+   * Does not touch BLE. Arms profile UI hold so board notifies cannot stale the controls
+   * until the next connect probe (or an explicit Ask).
+   */
+  const applyProfileToUi = useCallback((params: ProfileParams) => {
+    const snapshot = applyProfileToDevice(deviceRef.current, params)
+    deviceRef.current = snapshot
+    setDevice(snapshot)
+    setEqSlot(params.eqSlot)
+    setDrcSlot(params.drcSlot)
+    setButterSlot(params.butterSlot)
+    setButterSlotX(params.butterSlotX)
+    eqSlotRef.current = params.eqSlot
+    drcSlotRef.current = params.drcSlot
+    butterSlotRef.current = params.butterSlot
+    butterSlotXRef.current = params.butterSlotX
+    profileUiHoldRef.current = true
+    setEqConfirm(IDLE_CONFIRM)
+    setDrcConfirm(IDLE_CONFIRM)
+    setButterConfirm(IDLE_CONFIRM)
+    setButterXConfirm(IDLE_CONFIRM)
+    setRgbConfirm(IDLE_CONFIRM)
+    setVolumeConfirm(IDLE_CONFIRM)
+  }, [])
+
+  /**
    * Header Reset: select built-in Default, restore every profile field in the UI,
    * and when BLE is ready write volume + EQ (0x93–95) + safe crossover + RGB to
    * board RAM. Uses a two-click in-UI arm (no `window.confirm` — those dialogs
@@ -1652,31 +1908,15 @@ export default function App() {
     clearResetArm()
 
     const defaults = createDefaultProfileParams()
-    const snapshot = applyProfileToDevice(deviceRef.current, {
+    applyProfileToUi({
       ...defaults,
       eqPointType: HY5348_MUSIC_EQ_POINT_TYPE,
     })
-    deviceRef.current = snapshot
-    setDevice(snapshot)
-    setEqSlot(defaults.eqSlot)
-    setDrcSlot(defaults.drcSlot)
-    setButterSlot(defaults.butterSlot)
-    setButterSlotX(defaults.butterSlotX)
-    eqSlotRef.current = defaults.eqSlot
-    drcSlotRef.current = defaults.drcSlot
-    butterSlotRef.current = defaults.butterSlot
-    butterSlotXRef.current = defaults.butterSlotX
     setSelectedProfileId(DEFAULT_PROFILE_ID)
     setProfileNameDraft('Default')
     setProfileNote('Selected built-in Default profile.')
     setEqApplyNote(null)
     setXoverApplyNote(null)
-    setEqConfirm(IDLE_CONFIRM)
-    setDrcConfirm(IDLE_CONFIRM)
-    setButterConfirm(IDLE_CONFIRM)
-    setButterXConfirm(IDLE_CONFIRM)
-    setRgbConfirm(IDLE_CONFIRM)
-    setVolumeConfirm(IDLE_CONFIRM)
 
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
@@ -1822,7 +2062,7 @@ export default function App() {
       const dacOk = await forceDacLrFullUnmute()
       const eqOk = await applyFullEq({
         label: 'eq-reset-all-default',
-        snapshot,
+        snapshot: deviceRef.current,
         slot: HY5348_DEFAULT_SLOTS.eq,
       })
       const rgbOk = await applyRgb()
@@ -1868,6 +2108,7 @@ export default function App() {
   }, [
     applyFullEq,
     applyMusicVolume,
+    applyProfileToUi,
     applyRgb,
     askEffectDetailParsed,
     forceDacLrFullUnmute,
@@ -1909,7 +2150,16 @@ export default function App() {
       const modeLabel =
         role === 'slave' ? 'AppMode TwsSlavePlay (0x14)' : 'AppMode BtAudioPlay (0x06)'
       await ble.write(modeFrame, 'app-mode-before-flash')
-      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-bt-mode')
+      const flash = await persistEffectsToFlash(
+        (bytes, label) => ble.write(bytes, label),
+        'effect-save-fd-bt-mode',
+      )
+      if (!flash.ok) {
+        setTwsFlashNote(`Bluetooth mode flash failed: ${flash.error}`)
+        setError(flash.error)
+        pushLog({ direction: 'error', label: `BT mode EffectSaveFlash failed: ${flash.error}` })
+        return
+      }
       setTwsFlashNote(
         `${modeLabel} set · effects saved to flash (00 FD). Survives power-off.`,
       )
@@ -1925,7 +2175,29 @@ export default function App() {
     }
   }, [pushLog])
 
+  const clearProfileFlashArm = useCallback(() => {
+    if (profileFlashArmTimerRef.current != null) {
+      clearTimeout(profileFlashArmTimerRef.current)
+      profileFlashArmTimerRef.current = null
+    }
+    setProfileFlashArmed(null)
+  }, [])
+
+  const armProfileFlash = useCallback((action: ProfileFlashAction, note: string) => {
+    setProfileFlashArmed(action)
+    setProfileNote(note)
+    if (profileFlashArmTimerRef.current != null) {
+      clearTimeout(profileFlashArmTimerRef.current)
+    }
+    profileFlashArmTimerRef.current = setTimeout(() => {
+      profileFlashArmTimerRef.current = null
+      setProfileFlashArmed(null)
+      setProfileNote(null)
+    }, 6000)
+  }, [])
+
   const selectProfile = (id: string) => {
+    clearProfileFlashArm()
     setSelectedProfileId(id)
     const found = profiles.find((p) => p.id === id)
     setProfileNameDraft(found?.name ?? '')
@@ -1992,22 +2264,72 @@ export default function App() {
     await writeFrame(buildRgbPayload(params.rgb), 'profile-rgb')
   }
 
+  /**
+   * Write profile-covered settings to RAM, then persist effects (`00 FD`) and RGB (`F4`).
+   * Board flash is the current DSP/RGB bank — not a named browser profile slot.
+   */
+  const writeProfileToBoardFlash = async (
+    params: ProfileParams,
+    label: string,
+  ): Promise<boolean> => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setProfileNote('Connect BLE to write this profile to the board.')
+      return false
+    }
+    setError(null)
+    setProfileNote('Writing profile to board RAM, then flash (00 FD + RGB F4)…')
+    try {
+      await applyProfileFrames(params)
+      const flash = await persistEffectsToFlash(
+        (bytes, writeLabel) => ble.write(bytes, writeLabel),
+        `${label}-effect-fd`,
+      )
+      if (!flash.ok) {
+        setProfileNote(`Board effect flash failed: ${flash.error}`)
+        setError(flash.error)
+        pushLog({ direction: 'error', label: `${label} EffectSaveFlash failed: ${flash.error}` })
+        return false
+      }
+      await ble.write(buildRgbSaveFlash(), `${label}-rgb-f4`)
+      await delayMs(EFFECT_FLASH_PRE_SETTLE_MS)
+      pushLog({
+        direction: 'info',
+        label: `${label} → RAM + settle + EffectSaveFlash (00 FD) + RgbSaveFlash (F4)`,
+      })
+      return true
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setProfileNote(`Board flash failed: ${message}`)
+      pushLog({ direction: 'error', label: message })
+      return false
+    }
+  }
+
   const loadSelectedProfile = async () => {
+    clearProfileFlashArm()
     const profile = profiles.find((p) => p.id === selectedProfileId)
     if (!profile) return
     const params = profile.params
-    setDevice((prev) => applyProfileToDevice(prev, params))
-    setEqSlot(params.eqSlot)
-    setDrcSlot(params.drcSlot)
-    setButterSlot(params.butterSlot)
-    setButterSlotX(params.butterSlotX)
+    // UI first — whether or not BLE writes succeed.
+    applyProfileToUi(params)
     pushLog({ direction: 'info', label: `Loaded profile “${profile.name}” into UI` })
 
     const connected = phase === 'ready' && session
     if (connected && applyOnLoad) {
-      await applyProfileFrames(params)
-      setProfileNote(`Loaded “${profile.name}” and applied to device.`)
-      pushLog({ direction: 'info', label: `Applied profile “${profile.name}” to device` })
+      try {
+        await applyProfileFrames(params)
+        applyProfileToUi(params)
+        setProfileNote(`Loaded “${profile.name}” and applied to device (RAM).`)
+        pushLog({ direction: 'info', label: `Applied profile “${profile.name}” to device (RAM)` })
+      } catch (err) {
+        applyProfileToUi(params)
+        const message = err instanceof Error ? err.message : String(err)
+        setError(message)
+        setProfileNote(`Loaded “${profile.name}” into UI; device apply failed: ${message}`)
+        pushLog({ direction: 'error', label: message })
+      }
     } else if (connected) {
       setProfileNote(`Loaded “${profile.name}” into UI (device apply off).`)
     } else {
@@ -2015,7 +2337,35 @@ export default function App() {
     }
   }
 
+  const applySelectedProfileAndFlash = async () => {
+    const profile = profiles.find((p) => p.id === selectedProfileId)
+    if (!profile) return
+    if (phase !== 'ready' || !session) {
+      setProfileNote('Connect BLE to apply + flash this profile to the board.')
+      return
+    }
+    if (profileFlashArmed !== 'apply-flash') {
+      armProfileFlash(
+        'apply-flash',
+        `Click Confirm flash to load “${profile.name}”, write RAM, then flash effects (00 FD) + RGB (F4). Board stores current DSP state — not the profile name. Auto-cancels in 6s.`,
+      )
+      return
+    }
+    clearProfileFlashArm()
+    const params = profile.params
+    applyProfileToUi(params)
+    pushLog({ direction: 'info', label: `Apply + flash profile “${profile.name}”` })
+    const ok = await writeProfileToBoardFlash(params, `profile-apply-flash-${profile.name}`)
+    applyProfileToUi(params)
+    if (ok) {
+      setProfileNote(
+        `Loaded “${profile.name}” and flashed to board (effects 00 FD + RGB F4). Survives power-off.`,
+      )
+    }
+  }
+
   const handleSaveProfile = () => {
+    clearProfileFlashArm()
     const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
     const next = saveCurrentAsProfile(profiles, saveNameDraft, snap)
     if (next.length === profiles.length) {
@@ -2027,11 +2377,50 @@ export default function App() {
     setSelectedProfileId(created.id)
     setProfileNameDraft(created.name)
     setSaveNameDraft('')
-    setProfileNote(`Saved “${created.name}”.`)
-    pushLog({ direction: 'info', label: `Saved profile “${created.name}”` })
+    setProfileNote(`Saved “${created.name}” locally (browser only).`)
+    pushLog({ direction: 'info', label: `Saved profile “${created.name}” (local)` })
+  }
+
+  const handleSaveProfileLocalAndBoard = async () => {
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
+    const name = saveNameDraft.trim()
+    if (!name) {
+      setProfileNote('Enter a name to save the current UI as a profile.')
+      return
+    }
+    if (phase !== 'ready' || !session) {
+      setProfileNote('Connect BLE to save locally and flash to the board.')
+      return
+    }
+    if (profileFlashArmed !== 'save-local-board') {
+      armProfileFlash(
+        'save-local-board',
+        `Click Confirm flash to save “${name}” locally and write current UI to board flash (00 FD + RGB F4). Auto-cancels in 6s.`,
+      )
+      return
+    }
+    clearProfileFlashArm()
+    const next = saveCurrentAsProfile(profiles, saveNameDraft, snap)
+    if (next.length === profiles.length) {
+      setProfileNote('Enter a name to save the current UI as a profile.')
+      return
+    }
+    const created = next[next.length - 1]!
+    setProfiles(next)
+    setSelectedProfileId(created.id)
+    setProfileNameDraft(created.name)
+    setSaveNameDraft('')
+    pushLog({ direction: 'info', label: `Saved profile “${created.name}” (local + board)` })
+    const ok = await writeProfileToBoardFlash(snap, `profile-save-flash-${created.name}`)
+    if (ok) {
+      setProfileNote(
+        `Saved “${created.name}” locally and flashed to board (effects 00 FD + RGB F4).`,
+      )
+    }
   }
 
   const handleOverwriteProfile = () => {
+    clearProfileFlashArm()
     if (selectedProfile.builtIn) {
       setProfileNote('Default cannot be overwritten — save as a new profile instead.')
       return
@@ -2039,8 +2428,40 @@ export default function App() {
     const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
     const next = overwriteProfileParams(profiles, selectedProfileId, snap)
     setProfiles(next)
-    setProfileNote(`Updated “${selectedProfile.name}” with current UI.`)
-    pushLog({ direction: 'info', label: `Updated profile “${selectedProfile.name}”` })
+    setProfileNote(`Updated “${selectedProfile.name}” locally with current UI.`)
+    pushLog({ direction: 'info', label: `Updated profile “${selectedProfile.name}” (local)` })
+  }
+
+  const handleOverwriteProfileAndBoard = async () => {
+    if (selectedProfile.builtIn) {
+      setProfileNote('Default cannot be overwritten — save as a new profile instead.')
+      return
+    }
+    if (phase !== 'ready' || !session) {
+      setProfileNote('Connect BLE to update locally and flash to the board.')
+      return
+    }
+    if (profileFlashArmed !== 'update-board') {
+      armProfileFlash(
+        'update-board',
+        `Click Confirm flash to update “${selectedProfile.name}” locally and write current UI to board flash (00 FD + RGB F4). Auto-cancels in 6s.`,
+      )
+      return
+    }
+    clearProfileFlashArm()
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
+    const next = overwriteProfileParams(profiles, selectedProfileId, snap)
+    setProfiles(next)
+    pushLog({
+      direction: 'info',
+      label: `Updated profile “${selectedProfile.name}” (local + board)`,
+    })
+    const ok = await writeProfileToBoardFlash(snap, `profile-update-flash-${selectedProfile.name}`)
+    if (ok) {
+      setProfileNote(
+        `Updated “${selectedProfile.name}” locally and flashed to board (effects 00 FD + RGB F4).`,
+      )
+    }
   }
 
   const handleRenameProfile = () => {
@@ -2060,6 +2481,7 @@ export default function App() {
   }
 
   const handleDeleteProfile = () => {
+    clearProfileFlashArm()
     if (selectedProfile.builtIn) {
       setProfileNote('Default cannot be deleted.')
       return
@@ -2482,36 +2904,25 @@ export default function App() {
                 <button
                   type="button"
                   className="btn ghost"
-                  onClick={() => void writeFrame(buildAskEffectMainInfo(), 'ask-effect-main')}
+                  onClick={() => {
+                    releaseProfileUiHold()
+                    void writeFrame(buildAskEffectMainInfo(), 'ask-effect-main')
+                  }}
                 >
                   Ask effect main
                 </button>
                 <button
                   type="button"
                   className="btn ghost"
-                  onClick={() =>
+                  onClick={() => {
+                    releaseProfileUiHold()
                     void writeFrame(
                       buildAskEffectDetail(HY5348_DEFAULT_SLOTS.eq),
                       `ask-effect-${HY5348_DEFAULT_SLOTS.eq}`,
                     )
-                  }
+                  }}
                 >
                   Ask detail
-                </button>
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={phase !== 'ready'}
-                  title={tip('Save')}
-                  onClick={() =>
-                    void applyFullEq({
-                      label: 'eq-save',
-                      verify: true,
-                      slot: HY5348_DEFAULT_SLOTS.eq,
-                    })
-                  }
-                >
-                  Save
                 </button>
                 <button
                   type="button"
@@ -2531,15 +2942,23 @@ export default function App() {
                 >
                   EQ test flat
                 </button>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={phase !== 'ready'}
-                  title={tip('Save to flash')}
-                  onClick={() => void writeFrame(buildEffectSaveFlash(), 'effect-save-fd')}
-                >
-                  Save to flash
-                </button>
+              </div>
+              <BoardSyncActions
+                className="board-sync-actions--toolbar"
+                aria-label="EQ board sync"
+                disabled={phase !== 'ready'}
+                note={eqApplyNote}
+                onSave={() =>
+                  void applyFullEq({
+                    label: 'eq-save',
+                    verify: true,
+                    slot: HY5348_DEFAULT_SLOTS.eq,
+                  })
+                }
+                saveTitle={tip('Save')}
+                onSaveToFlash={() => void saveEqToFlash()}
+                flashTitle={tip('Save to flash')}
+              >
                 <button
                   type="button"
                   className="btn ghost"
@@ -2548,7 +2967,7 @@ export default function App() {
                 >
                   Reset
                 </button>
-              </div>
+              </BoardSyncActions>
               <div className="field-row music-tone-row" aria-label="Music tone (F0)">
                 <span className="field-label" title="Stock simple music EQ via F0 0x20–0x22 — live, no Save">
                   Music tone
@@ -2594,7 +3013,6 @@ export default function App() {
                 </div>
               </div>
             </div>
-            {eqApplyNote ? <p className="eq-apply-note">{eqApplyNote}</p> : null}
             <BoardConfirmLine status={eqConfirm} />
             {eqViewMode === 'graph' ? (
               <EqEditor
@@ -2630,7 +3048,6 @@ export default function App() {
               cut — never Low Pass at a low cut (that mutes mids). Quiet path?{' '}
               <strong title={tip('Reset crossover')}>Reset crossover</strong>.
             </p>
-            {xoverApplyNote ? <p className="eq-apply-note">{xoverApplyNote}</p> : null}
             <CrossoverViz crossover={device.crossover} onChange={updateCrossover} />
             <div className="field-row">
               <label title={tip('DRC slot')}>
@@ -2682,24 +3099,23 @@ export default function App() {
                   ))}
                 </select>
               </label>
-              <button
-                type="button"
-                className="btn primary"
-                title={tip('Save crossover')}
-                disabled={phase !== 'ready'}
-                onClick={() => void saveCrossover()}
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                className="btn ghost"
-                title={tip('Save crossover to flash')}
-                disabled={phase !== 'ready'}
-                onClick={() => void saveCrossoverToFlash()}
-              >
-                Save to flash
-              </button>
+            </div>
+            <BoardSyncActions
+              aria-label="Crossover board sync"
+              disabled={phase !== 'ready'}
+              note={
+                xoverApplyNote && !isSubXoverApplyNote(xoverApplyNote)
+                  ? xoverApplyNote
+                  : null
+              }
+              onFetch={() => void fetchCrossoverFromBoard()}
+              fetchBusy={xoverFetchBusy}
+              fetchTitle={tip('Fetch from board')}
+              onSave={() => void saveCrossover()}
+              saveTitle={tip('Save crossover')}
+              onSaveToFlash={() => void saveCrossoverToFlash()}
+              flashTitle={tip('Save crossover to flash')}
+            >
               <button
                 type="button"
                 className="btn ghost"
@@ -2708,7 +3124,7 @@ export default function App() {
               >
                 Reset crossover
               </button>
-            </div>
+            </BoardSyncActions>
             <div className="field-row">
               <label title={tip('DRC Freq 1')}>
                 <Abbr term="DRC Freq 1" tabIndex={-1} />
@@ -2876,25 +3292,23 @@ export default function App() {
                   onChange={(next) => updateCrossover({ subFilterOrder: next })}
                 />
               </label>
-              <button
-                type="button"
-                className="btn primary"
-                title={tip('Save sub')}
-                disabled={phase !== 'ready'}
-                onClick={() => void saveSubCrossover()}
-              >
-                Save sub
-              </button>
-              <button
-                type="button"
-                className="btn ghost"
-                title={tip('Save sub to flash')}
-                disabled={phase !== 'ready'}
-                onClick={() => void saveSubCrossoverToFlash()}
-              >
-                Save sub to flash
-              </button>
             </div>
+            <BoardSyncActions
+              className="board-sync-actions--compact"
+              aria-label="Sub crossover board sync"
+              disabled={phase !== 'ready'}
+              note={
+                xoverApplyNote && isSubXoverApplyNote(xoverApplyNote)
+                  ? xoverApplyNote
+                  : null
+              }
+              onSave={() => void saveSubCrossover()}
+              saveLabel="Save sub"
+              saveTitle={tip('Save sub')}
+              onSaveToFlash={() => void saveSubCrossoverToFlash()}
+              flashLabel="Save sub to flash"
+              flashTitle={tip('Save sub to flash')}
+            />
             <BoardConfirmLine status={butterXConfirm} />
           </section>
         ) : null}
@@ -3026,7 +3440,10 @@ export default function App() {
                 type="button"
                 className="btn ghost"
                 title={tip('Ask RGB')}
-                onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
+                onClick={() => {
+                  releaseProfileUiHold()
+                  void writeFrame(buildAskRgbConfig(), 'ask-rgb')
+                }}
               >
                 Ask RGB
               </button>
@@ -3062,8 +3479,9 @@ export default function App() {
             <p className="section-copy">
               Snapshots of <Abbr term="EQ" />, crossover/<Abbr term="DRC" />, <Abbr term="RGB" />,
               volume, and effect slots. Built-in <strong>Default</strong> resets the UI to factory
-              values and cannot be renamed or deleted. User profiles persist in this browser via
-              localStorage.
+              values and cannot be renamed or deleted. Named profiles live in this browser
+              (localStorage). Board flash stores the <em>current</em> DSP/RGB bank only — not
+              profile names.
             </p>
             <div className="profile-groups">
               <div className="profile-group">
@@ -3086,16 +3504,36 @@ export default function App() {
                     type="button"
                     className="btn primary"
                     onClick={() => void loadSelectedProfile()}
+                    title={tip('Load profile')}
                   >
                     Load
                   </button>
                   <button
                     type="button"
+                    className={`btn ghost${profileFlashArmed === 'apply-flash' ? ' is-armed' : ''}`}
+                    disabled={phase !== 'ready'}
+                    title={tip('Apply + flash profile')}
+                    onClick={() => void applySelectedProfileAndFlash()}
+                  >
+                    {profileFlashArmed === 'apply-flash' ? 'Confirm flash' : 'Apply + flash'}
+                  </button>
+                  <button
+                    type="button"
                     className="btn ghost"
                     disabled={selectedProfile.builtIn}
+                    title={tip('Update selected profile')}
                     onClick={handleOverwriteProfile}
                   >
                     Update selected
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ghost${profileFlashArmed === 'update-board' ? ' is-armed' : ''}`}
+                    disabled={selectedProfile.builtIn || phase !== 'ready'}
+                    title={tip('Update + flash profile')}
+                    onClick={() => void handleOverwriteProfileAndBoard()}
+                  >
+                    {profileFlashArmed === 'update-board' ? 'Confirm flash' : 'Update + flash'}
                   </button>
                   <button
                     type="button"
@@ -3113,8 +3551,21 @@ export default function App() {
                       checked={applyOnLoad}
                       onChange={(e) => setApplyOnLoad(e.target.checked)}
                     />
-                    Apply to device when <Abbr term="BLE" tabIndex={-1} /> connected
+                    Apply to device (<Abbr term="RAM" tabIndex={-1} />) when{' '}
+                    <Abbr term="BLE" tabIndex={-1} /> connected
                   </label>
+                  {profileFlashArmed ? (
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => {
+                        clearProfileFlashArm()
+                        setProfileNote(null)
+                      }}
+                    >
+                      Cancel flash
+                    </button>
+                  ) : null}
                 </div>
               </div>
               <div className="profile-group">
@@ -3152,8 +3603,24 @@ export default function App() {
                       placeholder="New profile name"
                     />
                   </label>
-                  <button type="button" className="btn primary" onClick={handleSaveProfile}>
-                    Save
+                  <button
+                    type="button"
+                    className="btn primary"
+                    title={tip('Save profile local')}
+                    onClick={handleSaveProfile}
+                  >
+                    Save local
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ghost${profileFlashArmed === 'save-local-board' ? ' is-armed' : ''}`}
+                    disabled={phase !== 'ready'}
+                    title={tip('Save profile local + board')}
+                    onClick={() => void handleSaveProfileLocalAndBoard()}
+                  >
+                    {profileFlashArmed === 'save-local-board'
+                      ? 'Confirm flash'
+                      : 'Save local + board'}
                   </button>
                 </div>
               </div>
@@ -3161,9 +3628,12 @@ export default function App() {
             {profileNote ? <p className="profile-note">{profileNote}</p> : null}
             <p className="hint">
               Snapshot includes music volume, 10 <Abbr term="EQ" /> bands (+{' '}
-              <Abbr term="Pregain">pregain</Abbr> / point type), <Abbr term="Butterworth" /> +{' '}
-              <Abbr term="DRC" /> crossover freqs, full <Abbr term="RGB" /> config, and
-              EQ/DRC/Butterworth slot ids — not <Abbr term="TWS" /> role or connection state.
+              <Abbr term="Pregain">pregain</Abbr> / point type), <Abbr term="Butterworth" />{' '}
+              (DacLR + DacX), <Abbr term="DRC" /> crossover freqs, full <Abbr term="RGB" /> config,
+              and EQ/DRC/Butterworth slot ids — not <Abbr term="TWS" /> role or connection state.
+              Board actions write those params to <Abbr term="RAM" />, then{' '}
+              <code title={tip('Save to flash')}>00 FD</code> +{' '}
+              <code title={tip('Save flash')}>F4</code> RGB flash.
             </p>
           </section>
         ) : null}
@@ -3268,7 +3738,10 @@ export default function App() {
                 type="button"
                 className="btn ghost"
                 title={tip('Ask RGB F5')}
-                onClick={() => void writeFrame(buildAskRgbConfig(), 'ask-rgb')}
+                onClick={() => {
+                  releaseProfileUiHold()
+                  void writeFrame(buildAskRgbConfig(), 'ask-rgb')
+                }}
               >
                 Ask RGB F5
               </button>

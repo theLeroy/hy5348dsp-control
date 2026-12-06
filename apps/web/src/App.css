@@ -215,7 +215,8 @@ code {
   border-color: var(--muted-dim);
 }
 
-.reset-all-btn.is-armed {
+.reset-all-btn.is-armed,
+.btn.is-armed {
   color: var(--ink);
   border-color: var(--signal, #c45c26);
   background: color-mix(in srgb, var(--signal, #c45c26) 14%, transparent);
@@ -633,6 +634,68 @@ code {
   font-family: var(--font-mono);
 }
 
+/* —— Board sync action strip (Fetch / Save / Save to flash) —— */
+
+.board-sync-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin: 0.75rem 0 0.85rem;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.board-sync-actions__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+}
+
+.board-sync-actions__group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.board-sync-actions__rule {
+  display: none;
+  width: 1px;
+  height: 1.35rem;
+  background: var(--line-soft);
+  flex-shrink: 0;
+}
+
+@media (min-width: 640px) {
+  .board-sync-actions__rule {
+    display: block;
+  }
+}
+
+.board-sync-actions__note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  line-height: 1.35;
+}
+
+.board-sync-actions--compact {
+  margin-top: 0.55rem;
+  margin-bottom: 0.55rem;
+  padding: 0.35rem 0;
+}
+
+.board-sync-actions--toolbar {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  flex: 1 1 auto;
+  min-width: min(100%, 18rem);
+}
+
 .board-confirm {
   margin: 0.35rem 0 0.75rem;
   padding: 0.35rem 0.55rem;
@@ -677,6 +740,15 @@ code {
 
 .eq-toolbar .field-row {
   margin: 0;
+}
+
+.eq-toolbar .board-sync-actions--toolbar {
+  align-self: stretch;
+  justify-content: center;
+}
+
+.eq-toolbar .board-sync-actions--toolbar .board-sync-actions__row {
+  align-items: center;
 }
 
 .music-tone-row {
