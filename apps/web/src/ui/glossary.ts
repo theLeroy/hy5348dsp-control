@@ -69,14 +69,18 @@ export const GLOSSARY = {
   'Save flash': 'Write the current RGB config into device flash so it survives power cycles.',
   'Ask APP_MODE': 'Read the firmware AppMode value (opcode EF) without changing it.',
   'AppMode BT': 'Set AppMode to normal Bluetooth music playback (standalone / leave TWS).',
+  'Save Bluetooth mode to flash':
+    'Re-assert AppMode for the selected TWS role (BtAudioPlay 0x06, or TwsSlavePlay 0x14 if slave), then send 00 FD (EffectSaveFlash) so EQ/DRC/Butterworth and other effect RAM survive power-off. Same flash opcode as EQ/crossover Save to flash.',
   'MSG slave mode': 'Send the firmware TWS-slave-mode message used when configuring a slave speaker.',
   'TWS pairing': 'Send the TWS pairing message so two speakers can link as a wireless stereo pair.',
   Save:
     'Write the full EQ blob to Music Pre EQ (0x93) plus DacLR Pre/Out (0x94/0x95), ask-detail, and compare. RAM only — no reboot/flash required to hear. Stock pointType is 4.',
   'Save to flash':
-    'Send 00 FD (EffectSaveFlash) so current EQ/DRC/effect RAM survives power cycles. Separate from Save (which only updates board RAM).',
+    'Send 00 FD (EffectSaveFlash) so current EQ/DRC/Butterworth/effect RAM survives power cycles. Separate from Save (which only updates board RAM).',
   'Save crossover':
-    'Write DRC crossover freqs and Butterworth cut/order/type/enable to board RAM, then ask-detail confirm. Enable follows the Filter on toggle (off = bypass). Edits stay in the UI until Save.',
+    'Write DRC crossover freqs and Butterworth cut/order/type/enable to board RAM, then ask-detail confirm. Enable follows the Filter on toggle (off = bypass). Edits stay in the UI until Save. Does not persist across power-off.',
+  'Save crossover to flash':
+    'First Save crossover to board RAM (DRC + Butterworth), then send 00 FD (EffectSaveFlash) so those effect params survive power cycles. Same flash opcode as EQ Save to flash.',
   'Apply DRC blob':
     'Write only the DRC crossover freqs to the DRC slot, ask-detail, and confirm freq1/freq2 match. Prefer Save crossover to write DRC + Butterworth together.',
   'Apply Butterworth':

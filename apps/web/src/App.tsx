@@ -242,6 +242,7 @@ export default function App() {
   const [eqApplyNote, setEqApplyNote] = useState<string | null>(null)
   const [musicTone, setMusicTone] = useState({ bass: 7, mid: 7, treble: 7 })
   const [xoverApplyNote, setXoverApplyNote] = useState<string | null>(null)
+  const [twsFlashNote, setTwsFlashNote] = useState<string | null>(null)
   const [resetNote, setResetNote] = useState<string | null>(null)
   /** In-UI arm for header Reset — avoids blocked `window.confirm` dialogs. */
   const [resetArmed, setResetArmed] = useState(false)
@@ -819,13 +820,13 @@ export default function App() {
   }, [askEffectDetailParsed, pushLog])
 
   /** Save DRC freqs + Butterworth (enable from filter on/off) to board RAM. */
-  const saveCrossover = useCallback(async () => {
+  const saveCrossover = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setXoverApplyNote('Connect BLE to save crossover to the board.')
       setDrcConfirm(unconfirmedStatus('drc', 'not connected'))
       setButterConfirm(unconfirmedStatus('butterworth', 'not connected'))
-      return
+      return false
     }
     setXoverApplyNote('Saving crossover (DRC + Butterworth)…')
     setError(null)
@@ -839,20 +840,51 @@ export default function App() {
           : `Butterworth on · cut ${snap.crossover.cutFreqHz} Hz`
       setXoverApplyNote(
         butterOk
-          ? `Crossover saved: DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel}`
+          ? `Crossover saved (RAM): DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel}`
           : `Crossover save finished with Butterworth confirm issue — see status below.`,
       )
       pushLog({
         direction: 'info',
         label: `Save crossover → DRC + Butterworth (${snap.crossover.filter})`,
       })
+      return butterOk
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setXoverApplyNote(`Crossover save failed: ${message}`)
       setError(message)
       pushLog({ direction: 'error', label: message })
+      return false
     }
   }, [applyButterworth, applyDrcBlob, pushLog])
+
+  /** RAM save crossover, then EffectSaveFlash (00 FD) so DRC/Butterworth survive power-off. */
+  const saveCrossoverToFlash = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote('Connect BLE to save crossover to flash.')
+      return
+    }
+    setError(null)
+    setXoverApplyNote('Saving crossover to RAM, then flash (00 FD)…')
+    try {
+      const ramOk = await saveCrossover()
+      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-xover')
+      setXoverApplyNote(
+        ramOk
+          ? 'Crossover saved to flash (00 FD). Survives power-off. Reboot to verify if you want.'
+          : 'Flash command sent (00 FD), but RAM confirm had issues — check DRC/Butterworth status.',
+      )
+      pushLog({
+        direction: 'info',
+        label: 'Save crossover to flash → RAM write + EffectSaveFlash (00 FD)',
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setXoverApplyNote(`Crossover flash save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [pushLog, saveCrossover])
 
   const applyRgb = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
@@ -1328,6 +1360,44 @@ export default function App() {
     await writeFrame(buildTwsCommand(role), `tws-${role}`)
   }
 
+  /**
+   * Re-assert Bluetooth / AppMode for the current TWS role, then EffectSaveFlash
+   * (`00 FD`) so effect params that go with BT music mode survive power-off.
+   * AppMode itself is set via F0; FD is the stock “save params to flash” path.
+   */
+  const saveBluetoothModeToFlash = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setTwsFlashNote('Connect BLE to save Bluetooth mode / effects to flash.')
+      return
+    }
+    setError(null)
+    setTwsFlashNote('Setting AppMode, then saving effects to flash (00 FD)…')
+    try {
+      const role = deviceRef.current.twsRole
+      const modeFrame =
+        role === 'slave'
+          ? buildAppMode(AppMode.TwsSlavePlay)
+          : buildAppMode(AppMode.BtAudioPlay)
+      const modeLabel =
+        role === 'slave' ? 'AppMode TwsSlavePlay (0x14)' : 'AppMode BtAudioPlay (0x06)'
+      await ble.write(modeFrame, 'app-mode-before-flash')
+      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-bt-mode')
+      setTwsFlashNote(
+        `${modeLabel} set · effects saved to flash (00 FD). Survives power-off.`,
+      )
+      pushLog({
+        direction: 'info',
+        label: `Save Bluetooth mode to flash → ${modeLabel} + EffectSaveFlash (00 FD)`,
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTwsFlashNote(`Bluetooth mode flash save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [pushLog])
+
   const selectProfile = (id: string) => {
     setSelectedProfileId(id)
     const found = profiles.find((p) => p.id === id)
@@ -1635,8 +1705,12 @@ export default function App() {
               Networking = <code>00 F0 FD 7E 7F</code> (<Abbr term="MSG" />
               _BT_TWS_PAIRING). Slave play = <Abbr term="AppMode" /> <code>0x14</code> via{' '}
               <code>00 F0 11 14 00</code>. No TWS-master AppMode exists — master stays on{' '}
-              <Abbr term="BT" /> music (<code>0x06</code>) + pairing.
+              <Abbr term="BT" /> music (<code>0x06</code>) + pairing.{' '}
+              <strong title={tip('Save Bluetooth mode to flash')}>Save to flash</strong> re-asserts
+              AppMode for the selected role, then <code>00 FD</code> so EQ/DRC/Butterworth RAM
+              survives power-off.
             </p>
+            {twsFlashNote ? <p className="eq-apply-note">{twsFlashNote}</p> : null}
             <div className="role-grid">
               {(['master', 'slave', 'standalone'] as const).map((role) => (
                 <button
@@ -1695,6 +1769,15 @@ export default function App() {
                 onClick={() => void writeFrame(buildAppMode(AppMode.BtAudioPlay), 'app-mode-bt')}
               >
                 AppMode BT
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                title={tip('Save Bluetooth mode to flash')}
+                disabled={phase !== 'ready'}
+                onClick={() => void saveBluetoothModeToFlash()}
+              >
+                Save to flash
               </button>
               <button
                 type="button"
@@ -1903,9 +1986,10 @@ export default function App() {
               <Abbr term="Crossover" /> / <Abbr term="DRC" />
             </h2>
             <p className="section-copy">
-              Edits stay in the UI until <strong title={tip('Save crossover')}>Save</strong>, which
-              writes <Abbr term="DRC" /> freqs + <Abbr term="Butterworth" /> (enable from{' '}
-              <em>Filter on</em>) to board RAM. Slots{' '}
+              Edits stay in the UI until <strong title={tip('Save crossover')}>Save</strong> (board
+              RAM). <strong title={tip('Save crossover to flash')}>Save to flash</strong> writes
+              RAM then <code>00 FD</code> so <Abbr term="DRC" /> / <Abbr term="Butterworth" />{' '}
+              survive power-off. Slots{' '}
               <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code> /{' '}
               <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. Leave Filter{' '}
               <strong>off</strong> for full-range music. Silence after a bad Save? Use{' '}
@@ -1971,6 +2055,15 @@ export default function App() {
                 onClick={() => void saveCrossover()}
               >
                 Save
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                title={tip('Save crossover to flash')}
+                disabled={phase !== 'ready'}
+                onClick={() => void saveCrossoverToFlash()}
+              >
+                Save to flash
               </button>
               <button
                 type="button"
