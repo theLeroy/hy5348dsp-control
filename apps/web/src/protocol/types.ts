@@ -79,14 +79,23 @@ export interface EqBand {
 
 export interface CrossoverState {
   filter: 'off' | 'butterworth' | 'unknown'
-  /** Butterworth `cutFreq` (standalone Butterworth effect). */
+  /** DacLR Butterworth `cutFreq` (satellites / main stereo). */
   cutFreqHz: number
   filterOrder: number
-  /** `ButterworthFilterType` wire u16. */
+  /** `ButterworthFilterType` wire u16 (DacLR). */
   filterType: number
   /** DRC `crossoverFreq1/2` (inside DRC / EQ_DRC blob). */
   freq1Hz: number
   freq2Hz: number
+  /**
+   * DacX / 2.1 sub Butterworth (`0x9B`).
+   * Typical: Low Pass @ 80–120 Hz with filter on.
+   */
+  subFilter: 'off' | 'butterworth' | 'unknown'
+  subCutFreqHz: number
+  subFilterOrder: number
+  /** `ButterworthFilterType` wire u16 (DacX sub). */
+  subFilterType: number
 }
 
 export interface RgbState {

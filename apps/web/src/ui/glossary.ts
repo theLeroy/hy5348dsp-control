@@ -63,7 +63,13 @@ export const GLOSSARY = {
   'DRC slot':
     'Read-only BLE effect address for the DRC blob (incl. crossover freqs) — filled from the effects probe (00 80). Slot = 0x81+index; typically 0x91 on HY5348.',
   'Butterworth slot':
-    'Read-only BLE effect address for the Butterworth crossover — filled from the effects probe (00 80). Slot = 0x81+index; typically 0x9A on HY5348.',
+    'Read-only BLE effect address for the DacLR (L/R) Butterworth crossover — filled from the effects probe (00 80). Typically 0x9A on HY5348.',
+  'DacX sub':
+    'DacX path is the 2.1 sub / SW channel. Butterworth slot 0x9B sets the sub low-pass (or high-pass) cut. Wire the subwoofer to SW terminals; use LP @ 80–120 Hz with Sub filter on.',
+  'Save sub':
+    'Write DacX Butterworth (0x9B) from the Sub controls to board RAM and confirm. Does not change DacLR satellite filter.',
+  'Save sub to flash':
+    'Save sub (DacX) to RAM, then send 00 FD so the sub crossover survives power-off.',
   'Main HW mode': 'Main LED hardware mode index — selects how the LED driver interprets the RGB config.',
   Rhythm: 'Rhythm sync — LEDs react to audio energy when enabled on the board.',
   'Save flash': 'Write the current RGB config into device flash so it survives power cycles.',
@@ -95,6 +101,8 @@ export const GLOSSARY = {
   'Ask RGB F5': 'Probe opcode F5 — read RGB config after auth.',
   'Re-probe 01/80/F5/EF':
     'Re-run safe post-auth reads: system main (01), effect slots (80), RGB (F5), AppMode (EF).',
+  'Re-probe board state':
+    'Re-fetch sys, effect slots, RGB, AppMode, EQ detail, DRC, and Butterworth from the board and merge into the UI (same as the automatic post-connect sync).',
   'Sys 01': 'System MainInfo notify (opcode 01) — mode, sample rate, master clock, reset flags.',
   'Effects 80': 'Effect main-info notify (opcode 80) — maps BLE slots to DSP effect types.',
   'RGB F5': 'RGB config notify (opcode F5) — LED enables, colors, effect mode, brightness, speed.',

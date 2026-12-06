@@ -294,7 +294,10 @@ export const HY5348_DEFAULT_SLOTS = {
   eq: 0x93,
   drc: 0x91,
   eqDrc: 0x98,
+  /** DacLR Butterworth (main L/R / satellites). */
   butterworth: 0x9a,
+  /** DacX Butterworth (2.1 sub / SW channel). */
+  butterworthX: 0x9b,
 } as const
 
 /** Stock Music Pre EQ `pointType` observed live on HY5348DSP. */
@@ -346,6 +349,40 @@ export function resolveMusicEqSlot(
   if (namedRange) return namedRange.slot
   const first = slots.find((s) => s.type === 0x04)
   return first?.slot ?? HY5348_DEFAULT_SLOTS.eq
+}
+
+/** Prefer DacLR DRC (`0x91`) over DacX DRC (`0x92`). */
+export function resolveDrcSlot(
+  slots: ReadonlyArray<{ slot: number; type: number }>,
+): number {
+  const preferred = slots.find((s) => s.slot === HY5348_DEFAULT_SLOTS.drc && s.type === 0x02)
+  if (preferred) return preferred.slot
+  const first = slots.find((s) => s.type === 0x02)
+  return first?.slot ?? HY5348_DEFAULT_SLOTS.drc
+}
+
+/** Prefer DacLR Butterworth (`0x9A`) over DacX (`0x9B`). */
+export function resolveButterworthSlot(
+  slots: ReadonlyArray<{ slot: number; type: number }>,
+): number {
+  const preferred = slots.find(
+    (s) => s.slot === HY5348_DEFAULT_SLOTS.butterworth && s.type === 0x6f,
+  )
+  if (preferred) return preferred.slot
+  const first = slots.find((s) => s.type === 0x6f)
+  return first?.slot ?? HY5348_DEFAULT_SLOTS.butterworth
+}
+
+/** Prefer DacX Butterworth (`0x9B`) for the 2.1 sub path. */
+export function resolveButterworthXSlot(
+  slots: ReadonlyArray<{ slot: number; type: number }>,
+): number {
+  const preferred = slots.find(
+    (s) => s.slot === HY5348_DEFAULT_SLOTS.butterworthX && s.type === 0x6f,
+  )
+  if (preferred) return preferred.slot
+  const second = slots.filter((s) => s.type === 0x6f)[1]
+  return second?.slot ?? HY5348_DEFAULT_SLOTS.butterworthX
 }
 
 /** Effect write marker byte after the effect slot id. */

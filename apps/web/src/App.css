@@ -594,6 +594,14 @@ code {
   }
 }
 
+.panel .subhead {
+  margin: 1.25rem 0 0.35rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--signal);
+  letter-spacing: 0.02em;
+}
+
 .panel h2 {
   margin: 0 0 0.25rem;
   font-size: 1.05rem;

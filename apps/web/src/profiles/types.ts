@@ -11,6 +11,8 @@ export interface ProfileParams {
   eqSlot: number
   drcSlot: number
   butterSlot: number
+  /** DacX / 2.1 sub Butterworth slot (typically `0x9B`). */
+  butterSlotX: number
 }
 
 export interface DspProfile {

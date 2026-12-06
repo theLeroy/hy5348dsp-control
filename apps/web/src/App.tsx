@@ -50,6 +50,9 @@ import {
   HY5348_MUSIC_EQ_POINT_TYPE,
   musicAudibleEqSlots,
   Opcode,
+  resolveButterworthSlot,
+  resolveButterworthXSlot,
+  resolveDrcSlot,
   resolveMusicEqSlot,
   SystemControlType,
 } from './protocol/opcodes'
@@ -161,7 +164,20 @@ function applyParsedNotify(
         eqPregainDb: parsed.pregainDb,
         eqPointType: parsed.pointType,
       }
-    case 'butterworth':
+    case 'butterworth': {
+      // DacX sub path is slot 0x9B; DacLR satellites use 0x9A.
+      if (parsed.slot === HY5348_DEFAULT_SLOTS.butterworthX) {
+        return {
+          ...prev,
+          crossover: {
+            ...prev.crossover,
+            subFilter: parsed.crossover.enable ? 'butterworth' : 'off',
+            subCutFreqHz: parsed.crossover.cutFreqHz,
+            subFilterOrder: parsed.crossover.filterOrder,
+            subFilterType: parsed.crossover.filterType,
+          },
+        }
+      }
       return {
         ...prev,
         crossover: {
@@ -172,6 +188,7 @@ function applyParsedNotify(
           filterType: parsed.crossover.filterType,
         },
       }
+    }
     case 'drc':
       return {
         ...prev,
@@ -232,6 +249,7 @@ export default function App() {
   const [eqSlot, setEqSlot] = useState<number>(defaultParams.eqSlot)
   const [drcSlot, setDrcSlot] = useState<number>(defaultParams.drcSlot)
   const [butterSlot, setButterSlot] = useState<number>(defaultParams.butterSlot)
+  const [butterSlotX, setButterSlotX] = useState<number>(defaultParams.butterSlotX)
   const [profiles, setProfiles] = useState(() => loadAllProfiles())
   const [selectedProfileId, setSelectedProfileId] = useState(DEFAULT_PROFILE_ID)
   const [profileNameDraft, setProfileNameDraft] = useState('Default')
@@ -249,6 +267,7 @@ export default function App() {
   const [eqConfirm, setEqConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [drcConfirm, setDrcConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [butterConfirm, setButterConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [butterXConfirm, setButterXConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [rgbConfirm, setRgbConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [volumeConfirm, setVolumeConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
 
@@ -256,6 +275,7 @@ export default function App() {
   const eqSlotRef = useRef(eqSlot)
   const drcSlotRef = useRef(drcSlot)
   const butterSlotRef = useRef(butterSlot)
+  const butterSlotXRef = useRef(butterSlotX)
   const phaseRef = useRef(phase)
   const sessionRef = useRef(session)
   const resetArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -271,6 +291,9 @@ export default function App() {
         break
       case 'butterworth':
         setButterConfirm(status)
+        break
+      case 'butterworth-x':
+        setButterXConfirm(status)
         break
       case 'rgb':
         setRgbConfirm(status)
@@ -293,6 +316,9 @@ export default function App() {
   useEffect(() => {
     butterSlotRef.current = butterSlot
   }, [butterSlot])
+  useEffect(() => {
+    butterSlotXRef.current = butterSlotX
+  }, [butterSlotX])
   useEffect(() => {
     phaseRef.current = phase
   }, [phase])
@@ -343,12 +369,11 @@ export default function App() {
       if (parsed.kind === 'unknown') return
       setDevice((prev) => applyParsedNotify(prev, parsed))
       if (parsed.kind === 'effect-main') {
-        // Prefer Music:Music Pre EQ (0x93) — first type=0x04 is Dynamic EQ Low.
+        // Prefer Music Pre EQ / DacLR DRC / DacLR Butterworth over Dynamic EQ / DacX.
         setEqSlot(resolveMusicEqSlot(parsed.info.slots))
-        const drc = parsed.info.slots.find((s) => s.type === 0x02)
-        const butter = parsed.info.slots.find((s) => s.type === 0x6f)
-        if (drc) setDrcSlot(drc.slot)
-        if (butter) setButterSlot(butter.slot)
+        setDrcSlot(resolveDrcSlot(parsed.info.slots))
+        setButterSlot(resolveButterworthSlot(parsed.info.slots))
+        setButterSlotX(resolveButterworthXSlot(parsed.info.slots))
       }
       pushLog({ direction: 'info', label: `parsed ${summarizeParsedNotify(parsed)}` })
     },
@@ -418,42 +443,121 @@ export default function App() {
     }
   }, [phase])
 
+  /**
+   * After auth: ask board for every readable snapshot and merge into UI state
+   * (sys, effect slots, RGB, AppMode, EQ, DRC, Butterworth). Explicit
+   * applyParsedNotify so the UI does not depend on onNotify race alone.
+   */
   const runPostAuthProbes = async (ble: Hy5348BleSession) => {
-    const probes: Array<{ frame: Uint8Array; opcode: number; label: string }> = [
-      { frame: buildAskSystemControl(SystemControlType.MainInfo), opcode: SystemControlType.MainInfo, label: 'sys-01' },
-      { frame: buildAskEffectMainInfo(), opcode: Opcode.EffectMainInfo, label: 'effects-80' },
-      { frame: buildAskRgbConfig(), opcode: Opcode.RgbConfig, label: 'rgb-f5' },
-      // Safe app-mode read (EF), not a mutating F0 func-control write.
-      { frame: buildAskFirmwareAppMode(), opcode: Opcode.FirmwareAppMode, label: 'app-mode-ef' },
-    ]
-
+    setProbeLabel('Fetching board state…')
     const results: string[] = []
-    let probedEqSlot: number = HY5348_DEFAULT_SLOTS.eq
-    for (const probe of probes) {
-      const pending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probe.opcode, 1500)
-      await ble.write(probe.frame, `post-auth probe ${probe.label}`)
-      const rx = await pending
-      if (!rx) {
-        results.push(`${probe.label}:timeout`)
-        pushLog({ direction: 'info', label: `probe ${probe.label} timed out` })
-        continue
+
+    const mergeParsed = (parsed: ParsedNotify, label: string) => {
+      if (parsed.kind === 'unknown') {
+        results.push(`${label}:unknown`)
+        return
       }
-      // onNotify already parses into UI state; summarize here for the probe line.
-      const parsed = parseNotify(rx)
-      results.push(`${probe.label}:${parsed.kind}`)
+      setDevice((prev) => {
+        const next = applyParsedNotify(prev, parsed)
+        deviceRef.current = next
+        return next
+      })
       if (parsed.kind === 'effect-main') {
-        probedEqSlot = resolveMusicEqSlot(parsed.info.slots)
+        const eq = resolveMusicEqSlot(parsed.info.slots)
+        const drc = resolveDrcSlot(parsed.info.slots)
+        const butter = resolveButterworthSlot(parsed.info.slots)
+        const butterX = resolveButterworthXSlot(parsed.info.slots)
+        setEqSlot(eq)
+        setDrcSlot(drc)
+        setButterSlot(butter)
+        setButterSlotX(butterX)
+        eqSlotRef.current = eq
+        drcSlotRef.current = drc
+        butterSlotRef.current = butter
+        butterSlotXRef.current = butterX
       }
+      results.push(`${label}:${parsed.kind}`)
     }
 
-    setEqSlot(probedEqSlot)
+    const askOpcode = async (
+      frame: Uint8Array,
+      opcode: number,
+      label: string,
+      timeoutMs = 1500,
+    ): Promise<ParsedNotify | null> => {
+      const pending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === opcode, timeoutMs)
+      await ble.write(frame, `post-auth probe ${label}`)
+      const rx = await pending
+      if (!rx) {
+        results.push(`${label}:timeout`)
+        pushLog({ direction: 'info', label: `probe ${label} timed out` })
+        return null
+      }
+      const parsed = parseNotify(rx)
+      mergeParsed(parsed, label)
+      return parsed
+    }
 
-    // Pull current EQ blob into the UI so the editor starts from device state.
-    const eqPending = ble.waitForNotify((bytes) => notifyOpcode(bytes) === probedEqSlot, 1500)
-    await ble.write(buildAskEffectDetail(probedEqSlot), `post-auth probe eq-0x${probedEqSlot.toString(16)}`)
-    const eqRx = await eqPending
-    results.push(eqRx ? `eq-0x${probedEqSlot.toString(16)}:${parseNotify(eqRx).kind}` : `eq-0x${probedEqSlot.toString(16)}:timeout`)
+    await askOpcode(
+      buildAskSystemControl(SystemControlType.MainInfo),
+      SystemControlType.MainInfo,
+      'sys-01',
+    )
+    const effectMain = await askOpcode(
+      buildAskEffectMainInfo(),
+      Opcode.EffectMainInfo,
+      'effects-80',
+    )
+    await askOpcode(buildAskRgbConfig(), Opcode.RgbConfig, 'rgb-f5')
+    // Safe app-mode read (EF), not a mutating F0 func-control write.
+    await askOpcode(buildAskFirmwareAppMode(), Opcode.FirmwareAppMode, 'app-mode-ef')
+
+    let probedEqSlot = eqSlotRef.current
+    let probedDrcSlot = drcSlotRef.current
+    let probedButterSlot = butterSlotRef.current
+    let probedButterXSlot = butterSlotXRef.current
+    if (effectMain?.kind === 'effect-main') {
+      probedEqSlot = resolveMusicEqSlot(effectMain.info.slots)
+      probedDrcSlot = resolveDrcSlot(effectMain.info.slots)
+      probedButterSlot = resolveButterworthSlot(effectMain.info.slots)
+      probedButterXSlot = resolveButterworthXSlot(effectMain.info.slots)
+      setEqSlot(probedEqSlot)
+      setDrcSlot(probedDrcSlot)
+      setButterSlot(probedButterSlot)
+      setButterSlotX(probedButterXSlot)
+      eqSlotRef.current = probedEqSlot
+      drcSlotRef.current = probedDrcSlot
+      butterSlotRef.current = probedButterSlot
+      butterSlotXRef.current = probedButterXSlot
+    }
+
+    // Effect detail blobs → EQ / DacLR + DacX crossover UI.
+    const detailAsks: Array<{ slot: number; label: string }> = [
+      { slot: probedEqSlot, label: `eq-0x${probedEqSlot.toString(16)}` },
+      { slot: probedDrcSlot, label: `drc-0x${probedDrcSlot.toString(16)}` },
+      { slot: probedButterSlot, label: `butter-0x${probedButterSlot.toString(16)}` },
+      { slot: probedButterXSlot, label: `butterX-0x${probedButterXSlot.toString(16)}` },
+    ]
+    for (const detail of detailAsks) {
+      await askOpcode(
+        buildAskEffectDetail(detail.slot),
+        detail.slot,
+        detail.label,
+        BOARD_CONFIRM_TIMEOUT_MS,
+      )
+    }
+
+    setEqConfirm(IDLE_CONFIRM)
+    setDrcConfirm(IDLE_CONFIRM)
+    setButterConfirm(IDLE_CONFIRM)
+    setButterXConfirm(IDLE_CONFIRM)
+    setRgbConfirm(IDLE_CONFIRM)
+    setVolumeConfirm(IDLE_CONFIRM)
     setProbeLabel(results.join(' · '))
+    pushLog({
+      direction: 'info',
+      label: `Board state synced → UI (${results.join(', ')})`,
+    })
   }
 
   const connect = async () => {
@@ -481,6 +585,7 @@ export default function App() {
         setEqConfirm(IDLE_CONFIRM)
         setDrcConfirm(IDLE_CONFIRM)
         setButterConfirm(IDLE_CONFIRM)
+        setButterXConfirm(IDLE_CONFIRM)
         setRgbConfirm(IDLE_CONFIRM)
         setVolumeConfirm(IDLE_CONFIRM)
         setResetNote(null)
@@ -819,35 +924,97 @@ export default function App() {
     }
   }, [askEffectDetailParsed, pushLog])
 
-  /** Save DRC freqs + Butterworth (enable from filter on/off) to board RAM. */
+  /** Write DacX / 2.1 sub Butterworth (slot 0x9B) from UI sub* fields. */
+  const applyButterworthX = useCallback(async (): Promise<boolean> => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setButterXConfirm(unconfirmedStatus('butterworth-x', 'not connected'))
+      return false
+    }
+    const snap = deviceRef.current
+    const slot = butterSlotXRef.current
+    const expected = {
+      cutFreqHz: snap.crossover.subCutFreqHz,
+      filterOrder: snap.crossover.subFilterOrder,
+      filterType: snap.crossover.subFilterType,
+      enable: snap.crossover.subFilter !== 'off',
+    }
+    setButterXConfirm(pendingConfirm('butterworth-x'))
+    try {
+      await ble.write(
+        buildEffectWrite(
+          slot,
+          buildButterworthPayload({
+            enable: expected.enable,
+            cutFreqHz: expected.cutFreqHz,
+            filterOrder: expected.filterOrder,
+            filterType: expected.filterType,
+          }),
+        ),
+        'butterworth-x-sub',
+      )
+      const parsed = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}`)
+      if (!parsed || parsed.kind !== 'butterworth') {
+        setButterXConfirm(
+          unconfirmedStatus('butterworth-x', parsed ? `unexpected ${parsed.kind}` : 'no notify'),
+        )
+        return false
+      }
+      const diff = compareButterworth(expected, {
+        cutFreqHz: parsed.crossover.cutFreqHz,
+        filterOrder: parsed.crossover.filterOrder,
+        filterType: parsed.crossover.filterType,
+        enable: parsed.crossover.enable,
+      })
+      setButterXConfirm(
+        diff ? mismatchStatus('butterworth-x', diff) : confirmedStatus('butterworth-x'),
+      )
+      return !diff
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setButterXConfirm(unconfirmedStatus('butterworth-x', message))
+      pushLog({ direction: 'error', label: message })
+      return false
+    }
+  }, [askEffectDetailParsed, pushLog])
+
+  /** Save DRC + DacLR Butterworth + DacX sub Butterworth to board RAM. */
   const saveCrossover = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setXoverApplyNote('Connect BLE to save crossover to the board.')
       setDrcConfirm(unconfirmedStatus('drc', 'not connected'))
       setButterConfirm(unconfirmedStatus('butterworth', 'not connected'))
+      setButterXConfirm(unconfirmedStatus('butterworth-x', 'not connected'))
       return false
     }
-    setXoverApplyNote('Saving crossover (DRC + Butterworth)…')
+    setXoverApplyNote('Saving crossover (DRC + DacLR + DacX sub)…')
     setError(null)
     try {
       await applyDrcBlob()
       const butterOk = await applyButterworth()
+      const butterXOk = await applyButterworthX()
       const snap = deviceRef.current
       const butterLabel =
         snap.crossover.filter === 'off'
-          ? 'Butterworth bypassed (enable=0)'
-          : `Butterworth on · cut ${snap.crossover.cutFreqHz} Hz`
+          ? 'DacLR bypass'
+          : `DacLR on · cut ${snap.crossover.cutFreqHz} Hz`
+      const subLabel =
+        snap.crossover.subFilter === 'off'
+          ? 'DacX sub bypass'
+          : `DacX sub LP/HP · cut ${snap.crossover.subCutFreqHz} Hz`
+      const ok = butterOk && butterXOk
       setXoverApplyNote(
-        butterOk
-          ? `Crossover saved (RAM): DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel}`
-          : `Crossover save finished with Butterworth confirm issue — see status below.`,
+        ok
+          ? `Crossover saved (RAM): DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel} · ${subLabel}`
+          : `Crossover save finished with confirm issues — see DacLR / DacX status below.`,
       )
       pushLog({
         direction: 'info',
-        label: `Save crossover → DRC + Butterworth (${snap.crossover.filter})`,
+        label: `Save crossover → DRC + DacLR (${snap.crossover.filter}) + DacX (${snap.crossover.subFilter})`,
       })
-      return butterOk
+      return ok
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setXoverApplyNote(`Crossover save failed: ${message}`)
@@ -855,7 +1022,63 @@ export default function App() {
       pushLog({ direction: 'error', label: message })
       return false
     }
-  }, [applyButterworth, applyDrcBlob, pushLog])
+  }, [applyButterworth, applyButterworthX, applyDrcBlob, pushLog])
+
+  /** Save only the 2.1 sub (DacX) Butterworth to RAM. */
+  const saveSubCrossover = useCallback(async (): Promise<boolean> => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote('Connect BLE to save sub (DacX) crossover.')
+      setButterXConfirm(unconfirmedStatus('butterworth-x', 'not connected'))
+      return false
+    }
+    setXoverApplyNote('Saving 2.1 sub (DacX Butterworth)…')
+    setError(null)
+    try {
+      const ok = await applyButterworthX()
+      const snap = deviceRef.current
+      setXoverApplyNote(
+        ok
+          ? `Sub saved (RAM): ${snap.crossover.subFilter === 'off' ? 'bypass' : `cut ${snap.crossover.subCutFreqHz} Hz`} @ 0x${butterSlotXRef.current.toString(16)}`
+          : 'Sub save finished with confirm issue — see status below.',
+      )
+      return ok
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setXoverApplyNote(`Sub save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+      return false
+    }
+  }, [applyButterworthX, pushLog])
+
+  const saveSubCrossoverToFlash = useCallback(async () => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setXoverApplyNote('Connect BLE to save sub crossover to flash.')
+      return
+    }
+    setError(null)
+    setXoverApplyNote('Saving sub to RAM, then flash (00 FD)…')
+    try {
+      const ramOk = await saveSubCrossover()
+      await ble.write(buildEffectSaveFlash(), 'effect-save-fd-sub')
+      setXoverApplyNote(
+        ramOk
+          ? 'Sub (DacX) saved to flash (00 FD). Survives power-off.'
+          : 'Flash command sent (00 FD), but sub RAM confirm had issues.',
+      )
+      pushLog({
+        direction: 'info',
+        label: 'Save sub crossover to flash → DacX Butterworth + EffectSaveFlash (00 FD)',
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setXoverApplyNote(`Sub flash save failed: ${message}`)
+      setError(message)
+      pushLog({ direction: 'error', label: message })
+    }
+  }, [pushLog, saveSubCrossover])
 
   /** RAM save crossover, then EffectSaveFlash (00 FD) so DRC/Butterworth survive power-off. */
   const saveCrossoverToFlash = useCallback(async () => {
@@ -1060,13 +1283,15 @@ export default function App() {
     setDevice(snapshot)
     setDrcSlot(defaults.drcSlot)
     setButterSlot(defaults.butterSlot)
+    setButterSlotX(defaults.butterSlotX)
     setDrcConfirm(IDLE_CONFIRM)
     setButterConfirm(IDLE_CONFIRM)
+    setButterXConfirm(IDLE_CONFIRM)
 
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setXoverApplyNote(
-        'Reset crossover UI to safe defaults (Butterworth bypass). Connect BLE, then press Reset crossover again to write the board.',
+        'Reset crossover UI to safe defaults (DacLR + DacX bypass). Connect BLE, then press Reset crossover again to write the board.',
       )
       return
     }
@@ -1074,6 +1299,7 @@ export default function App() {
     setXoverApplyNote('Writing safe crossover defaults to board…')
     setDrcConfirm(pendingConfirm('drc'))
     setButterConfirm(pendingConfirm('butterworth'))
+    setButterXConfirm(pendingConfirm('butterworth-x'))
     try {
       const butterExpected = butterworthExpectedFromCrossover(xo, false)
       await ble.write(
@@ -1112,6 +1338,48 @@ export default function App() {
         )
       }
 
+      const subExpected = {
+        cutFreqHz: xo.subCutFreqHz,
+        filterOrder: xo.subFilterOrder,
+        filterType: xo.subFilterType,
+        enable: false as const,
+      }
+      await ble.write(
+        buildEffectWrite(
+          defaults.butterSlotX,
+          buildButterworthPayload({
+            enable: false,
+            cutFreqHz: subExpected.cutFreqHz,
+            filterOrder: subExpected.filterOrder,
+            filterType: subExpected.filterType,
+          }),
+        ),
+        'butterworth-x-reset-bypass',
+      )
+      const subParsed = await askEffectDetailParsed(
+        ble,
+        defaults.butterSlotX,
+        `ask-effect-${defaults.butterSlotX}`,
+      )
+      if (!subParsed || subParsed.kind !== 'butterworth') {
+        setButterXConfirm(
+          unconfirmedStatus(
+            'butterworth-x',
+            subParsed ? `unexpected ${subParsed.kind}` : 'no notify',
+          ),
+        )
+      } else {
+        const subDiff = compareButterworth(subExpected, {
+          cutFreqHz: subParsed.crossover.cutFreqHz,
+          filterOrder: subParsed.crossover.filterOrder,
+          filterType: subParsed.crossover.filterType,
+          enable: subParsed.crossover.enable,
+        })
+        setButterXConfirm(
+          subDiff ? mismatchStatus('butterworth-x', subDiff) : confirmedStatus('butterworth-x'),
+        )
+      }
+
       const drcExpected = {
         crossoverFreq1Hz: xo.freq1Hz,
         crossoverFreq2Hz: xo.freq2Hz,
@@ -1146,14 +1414,18 @@ export default function App() {
       }
 
       setXoverApplyNote(
-        'Reset crossover written: Butterworth bypass (enable=0), DRC 80/120 Hz. Play music to confirm.',
+        'Reset crossover written: DacLR + DacX bypass (enable=0), DRC 80/120 Hz. Play music to confirm.',
       )
-      pushLog({ direction: 'info', label: 'Reset crossover → board (Butterworth bypass + DRC defaults)' })
+      pushLog({
+        direction: 'info',
+        label: 'Reset crossover → board (DacLR + DacX bypass + DRC defaults)',
+      })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       setDrcConfirm(unconfirmedStatus('drc', message))
       setButterConfirm(unconfirmedStatus('butterworth', message))
+      setButterXConfirm(unconfirmedStatus('butterworth-x', message))
       setXoverApplyNote(`Reset crossover UI done; board write failed: ${message}`)
       pushLog({ direction: 'error', label: message })
     }
@@ -1199,9 +1471,11 @@ export default function App() {
     setEqSlot(defaults.eqSlot)
     setDrcSlot(defaults.drcSlot)
     setButterSlot(defaults.butterSlot)
+    setButterSlotX(defaults.butterSlotX)
     eqSlotRef.current = defaults.eqSlot
     drcSlotRef.current = defaults.drcSlot
     butterSlotRef.current = defaults.butterSlot
+    butterSlotXRef.current = defaults.butterSlotX
     setSelectedProfileId(DEFAULT_PROFILE_ID)
     setProfileNameDraft('Default')
     setProfileNote('Selected built-in Default profile.')
@@ -1210,6 +1484,7 @@ export default function App() {
     setEqConfirm(IDLE_CONFIRM)
     setDrcConfirm(IDLE_CONFIRM)
     setButterConfirm(IDLE_CONFIRM)
+    setButterXConfirm(IDLE_CONFIRM)
     setRgbConfirm(IDLE_CONFIRM)
     setVolumeConfirm(IDLE_CONFIRM)
 
@@ -1438,6 +1713,18 @@ export default function App() {
       ),
       'profile-butterworth',
     )
+    await writeFrame(
+      buildEffectWrite(
+        params.butterSlotX,
+        buildButterworthPayload({
+          enable: params.crossover.subFilter !== 'off',
+          cutFreqHz: params.crossover.subCutFreqHz,
+          filterOrder: params.crossover.subFilterOrder,
+          filterType: params.crossover.subFilterType,
+        }),
+      ),
+      'profile-butterworth-x',
+    )
     await writeFrame(buildRgbPayload(params.rgb), 'profile-rgb')
   }
 
@@ -1449,6 +1736,7 @@ export default function App() {
     setEqSlot(params.eqSlot)
     setDrcSlot(params.drcSlot)
     setButterSlot(params.butterSlot)
+    setButterSlotX(params.butterSlotX)
     pushLog({ direction: 'info', label: `Loaded profile “${profile.name}” into UI` })
 
     const connected = phase === 'ready' && session
@@ -1464,7 +1752,7 @@ export default function App() {
   }
 
   const handleSaveProfile = () => {
-    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot })
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
     const next = saveCurrentAsProfile(profiles, saveNameDraft, snap)
     if (next.length === profiles.length) {
       setProfileNote('Enter a name to save the current UI as a profile.')
@@ -1484,7 +1772,7 @@ export default function App() {
       setProfileNote('Default cannot be overwritten — save as a new profile instead.')
       return
     }
-    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot })
+    const snap = snapshotFromUi({ device, eqSlot, drcSlot, butterSlot, butterSlotX })
     const next = overwriteProfileParams(profiles, selectedProfileId, snap)
     setProfiles(next)
     setProfileNote(`Updated “${selectedProfile.name}” with current UI.`)
@@ -1986,14 +2274,12 @@ export default function App() {
               <Abbr term="Crossover" /> / <Abbr term="DRC" />
             </h2>
             <p className="section-copy">
-              Edits stay in the UI until <strong title={tip('Save crossover')}>Save</strong> (board
-              RAM). <strong title={tip('Save crossover to flash')}>Save to flash</strong> writes
-              RAM then <code>00 FD</code> so <Abbr term="DRC" /> / <Abbr term="Butterworth" />{' '}
-              survive power-off. Slots{' '}
-              <code>0x{HY5348_DEFAULT_SLOTS.drc.toString(16)}</code> /{' '}
-              <code>0x{HY5348_DEFAULT_SLOTS.butterworth.toString(16)}</code>. Leave Filter{' '}
-              <strong>off</strong> for full-range music. Silence after a bad Save? Use{' '}
-              <strong title={tip('Reset crossover')}>Reset crossover</strong>.
+              <strong>DacLR</strong> (L/R satellites) + <strong>DacX</strong> (2.1 sub / SW). Edits
+              stay in the UI until <strong title={tip('Save crossover')}>Save</strong> (RAM) or{' '}
+              <strong title={tip('Save crossover to flash')}>Save to flash</strong> (
+              <code>00 FD</code>). Sub cut is typically <strong>LP @ 80–120 Hz</strong> with Sub
+              filter on. Leave DacLR Filter <strong>off</strong> for full-range sats (or HP at the
+              same cut). Silence? <strong title={tip('Reset crossover')}>Reset crossover</strong>.
             </p>
             {xoverApplyNote ? <p className="eq-apply-note">{xoverApplyNote}</p> : null}
             <CrossoverViz crossover={device.crossover} onChange={updateCrossover} />
@@ -2165,6 +2451,102 @@ export default function App() {
               </button>
             </div>
             <BoardConfirmLine status={butterConfirm} />
+
+            <h3 className="subhead" title={tip('DacX sub')}>
+              Sub (DacX / 2.1)
+            </h3>
+            <p className="section-copy">
+              Slot <code>0x{butterSlotX.toString(16)}</code> — wire the sub to the board{' '}
+              <strong>SW / SUB</strong> terminals. Set <strong>Low Pass</strong>, cut (e.g. 80 Hz),
+              turn <em>Sub filter</em> on, then <strong title={tip('Save sub')}>Save sub</strong>.
+            </p>
+            <div className="field-row">
+              <label title={tip('DacX sub')}>
+                DacX slot
+                <code className="slot-id-readonly" aria-label="DacX Butterworth slot">
+                  0x{butterSlotX.toString(16)}
+                </code>
+              </label>
+              <label
+                className="eq-master-enable"
+                title="When off, Save sub writes DacX Butterworth enable=0 (bypass)"
+              >
+                Sub filter
+                <button
+                  type="button"
+                  className={`eq-toggle-btn${device.crossover.subFilter !== 'off' ? ' is-on' : ''}`}
+                  aria-pressed={device.crossover.subFilter !== 'off'}
+                  onClick={() =>
+                    updateCrossover({
+                      subFilter: device.crossover.subFilter === 'off' ? 'butterworth' : 'off',
+                    })
+                  }
+                >
+                  {device.crossover.subFilter === 'off' ? 'Off' : 'On'}
+                </button>
+              </label>
+              <label title={tip('LP')}>
+                Sub type
+                <select
+                  value={device.crossover.subFilterType}
+                  onChange={(e) =>
+                    updateCrossover({ subFilterType: Number(e.target.value) })
+                  }
+                >
+                  {BUTTERWORTH_FILTER_TYPE_LABELS.map((opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      title={opt.value === 0 ? tip('LP') : tip('HP')}
+                    >
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label title="Sub low-pass / high-pass cut frequency">
+                Sub cut
+                <ModValueInput
+                  aria-label="DacX sub cut frequency"
+                  min={20}
+                  max={500}
+                  step={1}
+                  suffix="Hz"
+                  value={device.crossover.subCutFreqHz}
+                  onChange={(next) => updateCrossover({ subCutFreqHz: next })}
+                />
+              </label>
+              <label>
+                Sub order
+                <ModValueInput
+                  aria-label="DacX sub filter order"
+                  min={1}
+                  max={8}
+                  step={1}
+                  value={device.crossover.subFilterOrder}
+                  onChange={(next) => updateCrossover({ subFilterOrder: next })}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn primary"
+                title={tip('Save sub')}
+                disabled={phase !== 'ready'}
+                onClick={() => void saveSubCrossover()}
+              >
+                Save sub
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                title={tip('Save sub to flash')}
+                disabled={phase !== 'ready'}
+                onClick={() => void saveSubCrossoverToFlash()}
+              >
+                Save sub to flash
+              </button>
+            </div>
+            <BoardConfirmLine status={butterXConfirm} />
           </section>
         ) : null}
 
@@ -2494,13 +2876,13 @@ export default function App() {
                 type="button"
                 className="btn primary"
                 disabled={!session || phase !== 'ready'}
-                title={tip('Re-probe 01/80/F5/EF')}
+                title={tip('Re-probe board state')}
                 onClick={() => {
                   if (!session) return
                   void runPostAuthProbes(session)
                 }}
               >
-                Re-probe 01/80/F5/EF
+                Re-probe board → UI
               </button>
               <button
                 type="button"

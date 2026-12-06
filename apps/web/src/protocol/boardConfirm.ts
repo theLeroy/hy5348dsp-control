@@ -12,7 +12,13 @@ export const BOARD_CONFIRM_TIMEOUT_MS = 1500
 const GAIN_TOL = 0.05
 const Q_TOL = 0.02
 
-export type BoardConfirmKind = 'eq' | 'drc' | 'butterworth' | 'rgb' | 'volume'
+export type BoardConfirmKind =
+  | 'eq'
+  | 'drc'
+  | 'butterworth'
+  | 'butterworth-x'
+  | 'rgb'
+  | 'volume'
 
 export type BoardConfirmState =
   | 'idle'

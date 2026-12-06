@@ -22,6 +22,7 @@ export function cloneProfileParams(params: ProfileParams): ProfileParams {
     eqSlot: params.eqSlot,
     drcSlot: params.drcSlot,
     butterSlot: params.butterSlot,
+    butterSlotX: params.butterSlotX,
   }
 }
 
@@ -30,6 +31,7 @@ export function snapshotFromUi(args: {
   eqSlot: number
   drcSlot: number
   butterSlot: number
+  butterSlotX: number
 }): ProfileParams {
   return {
     musicVolume: args.device.musicVolume,
@@ -41,6 +43,7 @@ export function snapshotFromUi(args: {
     eqSlot: args.eqSlot,
     drcSlot: args.drcSlot,
     butterSlot: args.butterSlot,
+    butterSlotX: args.butterSlotX,
   }
 }
 
@@ -77,6 +80,7 @@ export function isProfileParams(value: unknown): value is ProfileParams {
     typeof p.eqSlot === 'number' &&
     typeof p.drcSlot === 'number' &&
     typeof p.butterSlot === 'number'
+    // butterSlotX optional for older saved profiles — filled in normalizeProfileParams
   )
 }
 
@@ -84,20 +88,23 @@ export function isProfileParams(value: unknown): value is ProfileParams {
 export function normalizeProfileParams(raw: unknown): ProfileParams | null {
   if (!isProfileParams(raw)) return null
   const defaults = createDefaultProfileParams()
+  const rawRec = raw as ProfileParams & { butterSlotX?: number }
   return cloneProfileParams({
     ...defaults,
-    ...raw,
-    crossover: { ...defaults.crossover, ...raw.crossover },
+    ...rawRec,
+    butterSlotX:
+      typeof rawRec.butterSlotX === 'number' ? rawRec.butterSlotX : defaults.butterSlotX,
+    crossover: { ...defaults.crossover, ...rawRec.crossover },
     rgb: {
       ...defaults.rgb,
-      ...raw.rgb,
-      mainColors: Array.isArray(raw.rgb.mainColors)
-        ? [...raw.rgb.mainColors]
+      ...rawRec.rgb,
+      mainColors: Array.isArray(rawRec.rgb.mainColors)
+        ? [...rawRec.rgb.mainColors]
         : [...defaults.rgb.mainColors],
-      extendColors: Array.isArray(raw.rgb.extendColors)
-        ? [...raw.rgb.extendColors]
+      extendColors: Array.isArray(rawRec.rgb.extendColors)
+        ? [...rawRec.rgb.extendColors]
         : [...defaults.rgb.extendColors],
     },
-    eqBands: raw.eqBands.map((band) => ({ ...band })),
+    eqBands: rawRec.eqBands.map((band) => ({ ...band })),
   })
 }
