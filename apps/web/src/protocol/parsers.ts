@@ -5,14 +5,18 @@
  * `parseAllMethod`: LE u16 words from offset 5, count = (len - 6) / 2.
  */
 
-import { qSpecialToDouble, rgbStateFromBytes } from './commands'
+import { parseQ312DbValue, qSpecialToDouble, rgbStateFromBytes } from './commands'
 import {
   HY5348_EFFECT_SLOT_TYPES,
   Opcode,
+  SYSTEM_DIGITAL_ENABLE_LABELS,
+  SYSTEM_DIGITAL_MUTE_LABELS,
   SystemControlType,
+  SystemDigitalEnable,
+  SystemDigitalMute,
 } from './opcodes'
 import { isA55A, notifyOpcode } from './framing'
-import type { CrossoverState, EqBand, RgbState, TwsRole } from './types'
+import type { CrossoverState, DacChannelSnapshot, EqBand, RgbState, TwsRole } from './types'
 
 export const SYSTEM_STATUS_LABELS = ['Standard', 'Sleep'] as const
 export const SYSTEM_RESET_LABELS = ['Standard', 'Reset'] as const
@@ -81,9 +85,18 @@ export type ParsedNotify =
   | { kind: 'rgb'; rgb: RgbState }
   | { kind: 'eq'; slot: number; enable: boolean; pregainDb: number; pointType: number; bands: EqBand[] }
   | { kind: 'butterworth'; slot: number; crossover: Pick<CrossoverState, 'cutFreqHz' | 'filterOrder' | 'filterType'> & { enable: boolean } }
-  | { kind: 'drc'; slot: number; crossoverFreq1Hz: number; crossoverFreq2Hz: number; enable: boolean }
+  | {
+      kind: 'drc'
+      slot: number
+      crossoverFreq1Hz: number
+      crossoverFreq2Hz: number
+      enable: boolean
+      /** Full 27 LE-u16 words — needed for crossover freq read-modify-write. */
+      words: number[]
+    }
   | { kind: 'app-mode'; info: FirmwareAppModeInfo }
   | { kind: 'func-control'; info: FuncControlInfo }
+  | { kind: 'sys-dac'; info: DacChannelSnapshot }
   | { kind: 'unknown'; opcode: number }
 
 function labelAt(labels: readonly string[], index: number): string {
@@ -261,13 +274,60 @@ export function parseDrcFromWords(words: number[]): {
   enable: boolean
   crossoverFreq1Hz: number
   crossoverFreq2Hz: number
+  words: number[]
 } | null {
-  if (words.length < 7) return null
+  // ASM `parseDRC` requires `#0x36` = 27 LE-u16 words.
+  if (words.length < 27) return null
   return {
     enable: words[0]! !== 0,
     crossoverFreq1Hz: words[5]!,
     crossoverFreq2Hz: words[6]!,
+    words: words.slice(0, 27),
   }
+}
+
+/**
+ * Sys DAC0/DAC1 (`00 09` / `00 0A`) — blutter `parseDAC`.
+ * Words: enable, sampleRate, mute, leftVolume(Q312), rightVolume(Q312), …
+ */
+export function parseSysDacFromWords(
+  type: number,
+  words: ReadonlyArray<number>,
+): DacChannelSnapshot | null {
+  if (words.length < 5) return null
+  const enable = words[0]! & 0xffff
+  const mute = words[2]! & 0xffff
+  const leftRaw = words[3]! & 0xffff
+  const rightRaw = words[4]! & 0xffff
+  const leftVolumeDb = parseQ312DbValue(leftRaw)
+  const rightVolumeDb = parseQ312DbValue(rightRaw)
+  const leftSilenced =
+    mute === SystemDigitalMute.LeftMute ||
+    mute === SystemDigitalMute.AllMute ||
+    enable === SystemDigitalEnable.AllDisable ||
+    enable === SystemDigitalEnable.RightEnable ||
+    leftRaw === 0 ||
+    (Number.isFinite(rightVolumeDb) &&
+      Number.isFinite(leftVolumeDb) &&
+      leftVolumeDb < rightVolumeDb - 40)
+
+  return {
+    type,
+    enable,
+    enableLabel: labelAt(SYSTEM_DIGITAL_ENABLE_LABELS, enable),
+    mute,
+    muteLabel: labelAt(SYSTEM_DIGITAL_MUTE_LABELS, mute),
+    leftVolumeDb,
+    rightVolumeDb,
+    leftSilenced,
+    words: words.slice(),
+  }
+}
+
+export function parseSysDacNotify(data: Uint8Array): DacChannelSnapshot | null {
+  const opcode = notifyOpcode(data)
+  if (opcode !== SystemControlType.Dac0 && opcode !== SystemControlType.Dac1) return null
+  return parseSysDacFromWords(opcode, parseNotifyWords(data))
 }
 
 export function twsRoleFromAppMode(mode: number | null | undefined): TwsRole {
@@ -285,6 +345,11 @@ export function parseNotify(data: Uint8Array): ParsedNotify {
   if (opcode === SystemControlType.MainInfo) {
     const info = parseSysMainInfo(data)
     if (info) return { kind: 'sys-main', info }
+  }
+
+  if (opcode === SystemControlType.Dac0 || opcode === SystemControlType.Dac1) {
+    const info = parseSysDacNotify(data)
+    if (info) return { kind: 'sys-dac', info }
   }
 
   if (opcode === Opcode.EffectMainInfo) {
@@ -344,6 +409,18 @@ export function summarizeParsedNotify(parsed: ParsedNotify): string {
   switch (parsed.kind) {
     case 'sys-main':
       return `sys ${parsed.info.modeLabel} ${parsed.info.sampleRateLabel} mclk=${parsed.info.mclkSourceLabel}`
+    case 'sys-dac': {
+      const d = parsed.info
+      const l =
+        Number.isFinite(d.leftVolumeDb) && d.leftVolumeDb !== Number.NEGATIVE_INFINITY
+          ? `${d.leftVolumeDb.toFixed(1)}dB`
+          : 'silent'
+      const r =
+        Number.isFinite(d.rightVolumeDb) && d.rightVolumeDb !== Number.NEGATIVE_INFINITY
+          ? `${d.rightVolumeDb.toFixed(1)}dB`
+          : 'silent'
+      return `dac0x${d.type.toString(16)} mute=${d.muteLabel} en=${d.enableLabel} L=${l} R=${r}${d.leftSilenced ? ' LEFT-SILENT' : ''}`
+    }
     case 'effect-main':
       return `effects count=${parsed.info.count} eq@0x${parsed.info.slots.find((s) => s.type === 0x04)?.slot.toString(16) ?? '?'}`
     case 'rgb':

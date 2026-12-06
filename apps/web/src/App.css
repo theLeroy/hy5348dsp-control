@@ -311,6 +311,11 @@ code {
   color: var(--signal);
 }
 
+.warn-line {
+  color: var(--warn, #b45309);
+  font-weight: 500;
+}
+
 .error {
   margin: 0.35rem 0 0;
   color: var(--danger);

@@ -9,6 +9,8 @@ import {
   RGB_EXTEND_COLOR_COUNT,
   RGB_MAIN_COLOR_COUNT,
   RgbFxEffect,
+  SystemDigitalEnable,
+  SystemDigitalMute,
   type RgbFxEffectName,
 } from './opcodes'
 import type { EqBand, RgbState, TwsRole } from './types'
@@ -176,10 +178,60 @@ export function buildEffectWrite(effectId: number, data: Uint8Array): Uint8Array
   return frameTx00OpcodePayload(effectId & 0xff, concat(Uint8Array.of(EFFECT_WRITE_MARKER), data))
 }
 
+/**
+ * System-control module write — same framing as effect slots:
+ * `00 <type> FF …LE-u16 words` (blutter `MvsAudioBaseModule` periodic update).
+ * Types: PGA0=`03`, DAC0=`09`, DAC1=`0A`, …
+ */
+export function buildSystemControlWrite(type: number, data: Uint8Array): Uint8Array {
+  return frameTx00OpcodePayload(type & 0xff, concat(Uint8Array.of(EFFECT_WRITE_MARKER), data))
+}
+
 /** Qn fixed-point helper matching `MvsBleUtil.doubleToQ(bits)`. */
 export function doubleToQ(value: number, bits: number): number {
   const scale = 2 ** bits
   return Math.round(value * scale)
+}
+
+/**
+ * `MvsBleUtil.formatQ312DbVal` — amplitude = 20^(dB/20), then Q12.
+ * 0 dB → raw `4096` (`0x1000`).
+ */
+export function formatQ312DbVal(db: number): number {
+  if (!Number.isFinite(db)) return 0
+  const linear = 20 ** (db / 20)
+  return clampU16(Math.round(linear * 2 ** 12))
+}
+
+/**
+ * `MvsBleUtil.parseQ312DbValue` — inverse of `formatQ312DbVal`.
+ * Raw `0` → `0` dB display (board uses 0 as empty / silent).
+ */
+export function parseQ312DbValue(raw: number): number {
+  const v = raw & 0xffff
+  if (v === 0) return Number.NEGATIVE_INFINITY
+  const linear = v / 2 ** 12
+  return (20 * Math.log(linear)) / Math.log(20)
+}
+
+/** 0 dB Q312 raw used by Force L+R full. */
+export const Q312_0DB = formatQ312DbVal(0)
+
+/**
+ * Patch Sys DAC blob for stereo unmute + 0 dB L/R volumes.
+ * Words: [0]=enable, [1]=sampleRate, [2]=mute, [3]=leftVolume, [4]=rightVolume, …
+ * Preserves remaining fields (sampleRate, dither, mode, …).
+ */
+export function patchDacLrFullUnmute(words: ReadonlyArray<number>): Uint8Array {
+  if (words.length < 5) {
+    throw new Error(`DAC blob needs ≥5 words, got ${words.length}`)
+  }
+  const next = words.slice()
+  next[0] = SystemDigitalEnable.AllEnable
+  next[2] = SystemDigitalMute.AllUnMute
+  next[3] = Q312_0DB
+  next[4] = Q312_0DB
+  return packParamWords(next)
 }
 
 /**
@@ -291,6 +343,9 @@ export function buildButterworthPayload(options: {
  *
  * qL/qH/thresholds/ratios/attacks/releases/pregains use Q10 (`*1024`) via
  * `addQDouble` in ASM; crossoverFreq is raw Hz (same as EQ filterFC).
+ *
+ * Prefer {@link patchDrcCrossoverFreqs} for live Save — a full skeleton write
+ * clobbers board compressor fields the UI does not expose.
  */
 export function buildDrcPayload(options: {
   enable?: boolean
@@ -329,7 +384,25 @@ export function buildDrcPayload(options: {
   ])
 }
 
-/** @deprecated Prefer `buildDrcPayload` / `buildButterworthPayload`. */
+/**
+ * Patch only DRC crossoverFreq1/2 (words[5]/[6]) on an existing 27-word blob.
+ * Preserves enable/mode/cfType/q/thresholds/ratios/attacks/releases/pregains.
+ */
+export function patchDrcCrossoverFreqs(
+  words: ReadonlyArray<number>,
+  crossoverFreq1Hz: number,
+  crossoverFreq2Hz: number,
+): Uint8Array {
+  if (words.length < 27) {
+    throw new Error(`DRC blob needs 27 words, got ${words.length}`)
+  }
+  const next = words.slice(0, 27)
+  next[5] = clampU16(crossoverFreq1Hz)
+  next[6] = clampU16(crossoverFreq2Hz)
+  return packParamWords(next)
+}
+
+/** @deprecated Prefer `patchDrcCrossoverFreqs` / `buildDrcPayload` / `buildButterworthPayload`. */
 export function buildCrossoverPayload(freq1Hz: number, freq2Hz: number): Uint8Array {
   return buildDrcPayload({ crossoverFreq1Hz: freq1Hz, crossoverFreq2Hz: freq2Hz })
 }

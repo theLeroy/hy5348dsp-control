@@ -91,6 +91,46 @@ export const SystemControlType = {
 export type SystemControlType = (typeof SystemControlType)[keyof typeof SystemControlType]
 
 /**
+ * `MvsSystemDigitalMute.off_14` — Sys DAC word[2].
+ * **LeftMute (1) silences the left DAC channel only.**
+ */
+export const SystemDigitalMute = {
+  AllUnMute: 0,
+  LeftMute: 1,
+  RightMute: 2,
+  AllMute: 3,
+} as const
+
+export type SystemDigitalMute = (typeof SystemDigitalMute)[keyof typeof SystemDigitalMute]
+
+export const SYSTEM_DIGITAL_MUTE_LABELS = [
+  'AllUnMute',
+  'LeftMute',
+  'RightMute',
+  'AllMute',
+] as const
+
+/**
+ * `MvsSystemDigitalEnable.off_14` — Sys DAC word[0].
+ * **RightEnable (2) leaves left disabled; AllDisable (0) silences both.**
+ */
+export const SystemDigitalEnable = {
+  AllDisable: 0,
+  LeftEnable: 1,
+  RightEnable: 2,
+  AllEnable: 3,
+} as const
+
+export type SystemDigitalEnable = (typeof SystemDigitalEnable)[keyof typeof SystemDigitalEnable]
+
+export const SYSTEM_DIGITAL_ENABLE_LABELS = [
+  'AllDisable',
+  'LeftEnable',
+  'RightEnable',
+  'AllEnable',
+] as const
+
+/**
  * `MvsFuncControlType.off_14` wire values — third byte of `00 F0 <type> <valLE16>`.
  */
 export const FuncControlType = {

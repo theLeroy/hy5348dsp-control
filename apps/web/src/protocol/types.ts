@@ -148,6 +148,20 @@ export interface EffectSlotSnapshot {
   name: string
 }
 
+/** Sys DAC0/DAC1 snapshot — can silence left alone via mute/enable/volume. */
+export interface DacChannelSnapshot {
+  type: number
+  enable: number
+  enableLabel: string
+  mute: number
+  muteLabel: string
+  leftVolumeDb: number
+  rightVolumeDb: number
+  /** True when mute/enable/volume would silence left while right can still play. */
+  leftSilenced: boolean
+  words: number[]
+}
+
 export interface DeviceSnapshot {
   name: string
   twsRole: TwsRole
@@ -162,6 +176,10 @@ export interface DeviceSnapshot {
   rgb: RgbState
   /** Last parsed sys MainInfo from opcode `01`. */
   sysMain?: SysMainInfoSnapshot
+  /** Sys DAC0 (`09`) — main stereo DAC; LeftMute silences L only. */
+  dac0?: DacChannelSnapshot
+  /** Sys DAC1 (`0A`). */
+  dac1?: DacChannelSnapshot
   /** Effect slot↔type map from opcode `80`. */
   effectSlots?: EffectSlotSnapshot[]
   /** Primary firmware app mode from `EF` notify (u8). */

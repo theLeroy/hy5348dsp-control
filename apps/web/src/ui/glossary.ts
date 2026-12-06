@@ -78,23 +78,25 @@ export const GLOSSARY = {
   'Save Bluetooth mode to flash':
     'Re-assert AppMode for the selected TWS role (BtAudioPlay 0x06, or TwsSlavePlay 0x14 if slave), then send 00 FD (EffectSaveFlash) so EQ/DRC/Butterworth and other effect RAM survive power-off. Same flash opcode as EQ/crossover Save to flash.',
   'MSG slave mode': 'Send the firmware TWS-slave-mode message used when configuring a slave speaker.',
+  'Force L+R full':
+    'Read Sys DAC0 (00 09) + DAC1 (00 0A), patch enable=AllEnable, mute=AllUnMute, left/right volume=0 dB (Q312), write back, set music vol 100 and AppMode BT. Fixes LeftMute / RightEnable / zero L gain — the only protocol path that can silence left alone. Does not change PGA line enables or flash.',
   'TWS pairing': 'Send the TWS pairing message so two speakers can link as a wireless stereo pair.',
   Save:
     'Write the full EQ blob to Music Pre EQ (0x93) plus DacLR Pre/Out (0x94/0x95), ask-detail, and compare. RAM only — no reboot/flash required to hear. Stock pointType is 4.',
   'Save to flash':
     'Send 00 FD (EffectSaveFlash) so current EQ/DRC/Butterworth/effect RAM survives power cycles. Separate from Save (which only updates board RAM).',
   'Save crossover':
-    'Write DRC crossover freqs and Butterworth cut/order/type/enable to board RAM, then ask-detail confirm. Enable follows the Filter on toggle (off = bypass). Edits stay in the UI until Save. Does not persist across power-off.',
+    'Write DRC freqs (read-modify-write on 0x91) + DacLR Butterworth (0x9A) + DacX sub Butterworth (0x9B) to board RAM, then confirm. Filter on / Sub filter control enable (off = bypass). DacLR Low Pass at a low cut silences sats/mids — use Off for full-range or High Pass for 2.1 sats. Does not persist across power-off.',
   'Save crossover to flash':
     'First Save crossover to board RAM (DRC + Butterworth), then send 00 FD (EffectSaveFlash) so those effect params survive power cycles. Same flash opcode as EQ Save to flash.',
   'Apply DRC blob':
-    'Write only the DRC crossover freqs to the DRC slot, ask-detail, and confirm freq1/freq2 match. Prefer Save crossover to write DRC + Butterworth together.',
+    'Read the live DacLR:Drc blob (0x91), patch only crossoverFreq1/2, write it back, then confirm. Does not rebuild compressor thresholds/ratios/pregains. Prefer Save crossover to write DRC + DacLR/DacX Butterworth together. DRC freqs are multi-band compressor splits — not L vs R speaker routing.',
   'Apply Butterworth':
     'Write only Butterworth cut/order/type/enable (from Filter on), ask-detail, and confirm. Prefer Save crossover for a full write.',
   'Reset crossover':
     'Restore safe passthrough crossover defaults in the UI and immediately write Butterworth (enable=0) + DRC freqs to the board when connected — restores audio after a bad Save.',
   'Reset all':
-    'Two-click confirm (no browser dialog). Loads built-in Default and restores volume, EQ (Music Pre 0x93–95, pointType 4), crossover/DRC (Butterworth bypass), RGB, and slots in the UI. When BLE is connected, writes those params to board RAM. Does not change TWS/AppMode and does not save to flash (00 FD).',
+    'Two-click confirm (no browser dialog). Loads built-in Default and restores volume, EQ (Music Pre 0x93–95, pointType 4), crossover/DRC (Butterworth bypass), RGB, and slots in the UI. When BLE is connected, also Force L+R full on Sys DAC0/DAC1 (AllUnMute + AllEnable + 0 dB), then writes those params to board RAM. Does not save to flash (00 FD).',
   'Ask RGB': 'Request the current RGB config from the device (opcode F5 notify).',
   'Apply RGB':
     'Send the full RGB config body (opcode F5), then ask F5 and compare — Board confirmed / mismatch / unconfirmed.',

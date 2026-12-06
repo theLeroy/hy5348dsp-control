@@ -27,7 +27,7 @@ const CURVE_POINTS = 160
 const FREQ_TICKS = [100, 1000, 10_000] as const
 const GAIN_TICKS = [0, -12, -24, -36, -48] as const
 
-type DragTarget = 'cut' | 'freq1' | 'freq2'
+type DragTarget = 'cut' | 'subCut' | 'freq1' | 'freq2'
 
 export interface CrossoverVizProps {
   crossover: CrossoverState
@@ -53,6 +53,10 @@ function complementaryType(filterType: number): number {
   return filterType === ButterworthFilterType.HighPass
     ? ButterworthFilterType.LowPass
     : ButterworthFilterType.HighPass
+}
+
+function typeLabelFor(filterType: number): 'HP' | 'LP' {
+  return filterType === ButterworthFilterType.HighPass ? 'HP' : 'LP'
 }
 
 export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
@@ -83,6 +87,22 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
     [frequencies, crossover.cutFreqHz, crossover.filterOrder, crossover.filterType],
   )
 
+  const subDb = useMemo(
+    () =>
+      computeButterworthCurveDb(
+        frequencies,
+        crossover.subCutFreqHz,
+        crossover.subFilterOrder,
+        crossover.subFilterType,
+      ),
+    [
+      frequencies,
+      crossover.subCutFreqHz,
+      crossover.subFilterOrder,
+      crossover.subFilterType,
+    ],
+  )
+
   const primaryPath = useMemo(
     () => pathFromCurve(frequencies, primaryDb),
     [frequencies, primaryDb],
@@ -91,14 +111,20 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
     () => pathFromCurve(frequencies, complementDb),
     [frequencies, complementDb],
   )
+  const subPath = useMemo(
+    () => pathFromCurve(frequencies, subDb),
+    [frequencies, subDb],
+  )
 
   const cutX = freqToLogX(crossover.cutFreqHz, GRAPH_W)
   const cutY = xoGainToY(-3, GRAPH_H)
+  const subCutX = freqToLogX(crossover.subCutFreqHz, GRAPH_W)
+  const subCutY = xoGainToY(-3, GRAPH_H)
   const freq1X = freqToLogX(crossover.freq1Hz, GRAPH_W)
   const freq2X = freqToLogX(crossover.freq2Hz, GRAPH_W)
 
-  const typeLabel =
-    crossover.filterType === ButterworthFilterType.HighPass ? 'HP' : 'LP'
+  const typeLabel = typeLabelFor(crossover.filterType)
+  const subTypeLabel = typeLabelFor(crossover.subFilterType)
 
   const clientToGraphX = useCallback((clientX: number) => {
     const svg = svgRef.current
@@ -114,6 +140,7 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
       if (x === null) return
       const hz = Math.round(clampXoFrequencyHz(logXToFreq(x, GRAPH_W)))
       if (target === 'cut') onChange({ cutFreqHz: hz })
+      else if (target === 'subCut') onChange({ subCutFreqHz: hz })
       else if (target === 'freq1') onChange({ freq1Hz: hz })
       else onChange({ freq2Hz: hz })
     },
@@ -151,7 +178,7 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
           className="xo-viz-graph"
           viewBox={`0 0 ${GRAPH_W} ${GRAPH_H}`}
           role="img"
-          aria-label={`Butterworth ${typeLabel} response, cut ${formatFrequency(crossover.cutFreqHz)}, order ${crossover.filterOrder}`}
+          aria-label={`DacLR ${typeLabel} cut ${formatFrequency(crossover.cutFreqHz)}, Sub ${subTypeLabel} cut ${formatFrequency(crossover.subCutFreqHz)}`}
         >
           <rect className="xo-viz-plot" x={0} y={0} width={GRAPH_W} height={GRAPH_H} />
 
@@ -184,6 +211,8 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
           {/* Complementary Butterworth (muted) — same cut/order, opposite LP/HP. */}
           <path className="xo-viz-curve-soft" d={complementPath} fill="none" />
           <path className="xo-viz-curve" d={primaryPath} fill="none" />
+          {/* DacX / 2.1 sub Butterworth response */}
+          <path className="xo-viz-curve-sub" d={subPath} fill="none" />
 
           {/* DRC freq markers */}
           <line
@@ -233,7 +262,31 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
             </text>
           </g>
 
-          {/* Butterworth cut handle at ≈ −3 dB */}
+          {/* Sub (DacX) cut handle at ≈ −3 dB */}
+          <line
+            className="xo-viz-cut-line xo-viz-cut-line-sub"
+            x1={subCutX}
+            y1={0}
+            x2={subCutX}
+            y2={GRAPH_H}
+          />
+          <g
+            className="xo-viz-handle xo-viz-handle-sub"
+            transform={`translate(${subCutX} ${subCutY})`}
+            onPointerDown={(e) => onHandlePointerDown('subCut', e)}
+            onPointerMove={onHandlePointerMove}
+            onPointerUp={onHandlePointerUp}
+            onPointerCancel={onHandlePointerUp}
+            style={{ cursor: 'ew-resize', touchAction: 'none' }}
+          >
+            <title>{`Sub cut · ${formatFrequency(crossover.subCutFreqHz)} · ${subTypeLabel} N${crossover.subFilterOrder}`}</title>
+            <circle r={9} />
+            <text textAnchor="middle" dominantBaseline="central">
+              S
+            </text>
+          </g>
+
+          {/* DacLR Butterworth cut handle at ≈ −3 dB */}
           <line
             className="xo-viz-cut-line"
             x1={cutX}
@@ -263,11 +316,14 @@ export function CrossoverViz({ crossover, onChange }: CrossoverVizProps) {
           Butterworth {typeLabel} N{crossover.filterOrder} · {formatFrequency(crossover.cutFreqHz)}
         </span>
         <span className="xo-viz-legend-item xo-viz-legend-soft">complement</span>
+        <span className="xo-viz-legend-item xo-viz-legend-sub">
+          Sub {subTypeLabel} N{crossover.subFilterOrder} · {formatFrequency(crossover.subCutFreqHz)}
+        </span>
         <span className="xo-viz-legend-item xo-viz-legend-drc">
           DRC {formatFrequency(crossover.freq1Hz)} / {formatFrequency(crossover.freq2Hz)}
         </span>
         <span className="xo-viz-legend-hint">
-          Drag C / 1 / 2 · {XO_FREQ_MIN_HZ}–{XO_FREQ_MAX_HZ} Hz · live preview (Apply still required)
+          Drag C / S / 1 / 2 · {XO_FREQ_MIN_HZ}–{XO_FREQ_MAX_HZ} Hz · live preview (Apply still required)
         </span>
       </p>
     </div>

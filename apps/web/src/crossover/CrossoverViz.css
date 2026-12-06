@@ -3,6 +3,7 @@
 .xo-viz {
   --xo-plot: var(--bg-plot, #12151a);
   --xo-curve: var(--signal, #40c4d4);
+  --xo-sub: var(--ok, #6bcf8e);
   --xo-handle: var(--accent, #ff9a3c);
   --xo-handle-ink: var(--accent-ink, #1a1208);
   --xo-line: var(--line, #181c22);
@@ -61,11 +62,23 @@
   pointer-events: none;
 }
 
+.xo-viz-curve-sub {
+  stroke: var(--xo-sub);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
 .xo-viz-cut-line {
   stroke: color-mix(in srgb, var(--xo-handle) 55%, transparent);
   stroke-width: 1;
   stroke-dasharray: 3 4;
   pointer-events: none;
+}
+
+.xo-viz-cut-line-sub {
+  stroke: color-mix(in srgb, var(--xo-sub) 55%, transparent);
 }
 
 .xo-viz-marker-line {
@@ -92,6 +105,15 @@
 
 .xo-viz-handle-drc circle {
   fill: color-mix(in srgb, var(--xo-handle) 72%, #8a8a8a);
+}
+
+.xo-viz-handle-sub circle {
+  fill: var(--xo-sub);
+  stroke: #0e1a12;
+}
+
+.xo-viz-handle-sub text {
+  fill: #0e1a12;
 }
 
 .xo-viz-legend {
@@ -130,6 +152,10 @@
   background: transparent;
   border-top: 2px dashed color-mix(in srgb, var(--xo-curve) 50%, transparent);
   height: 0;
+}
+
+.xo-viz-legend-sub {
+  color: var(--xo-sub);
 }
 
 .xo-viz-legend-drc {

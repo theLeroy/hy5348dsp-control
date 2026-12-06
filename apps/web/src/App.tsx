@@ -37,9 +37,12 @@ import {
   buildMute,
   buildRgbPayload,
   buildRgbSaveFlash,
+  buildSystemControlWrite,
   buildTwsCommand,
   buildTwsPairing,
   buildTwsSlaveModeMessage,
+  patchDacLrFullUnmute,
+  patchDrcCrossoverFreqs,
   EFFECT_TYPE_HINTS,
 } from './protocol/commands'
 import { notifyOpcode } from './protocol/framing'
@@ -63,12 +66,14 @@ import {
   type ParsedNotify,
 } from './protocol/parsers'
 import { CrossoverViz } from './crossover/CrossoverViz'
+import { XO_FREQ_MAX_HZ, XO_FREQ_MIN_HZ } from './crossover/butterworthResponse'
 import { EqClassic } from './eq/EqClassic'
 import { EqEditor } from './eq/EqEditor'
 import { readEqViewMode, writeEqViewMode, type EqViewMode } from './eq/eqViewMode'
 import { RgbPreview } from './rgb/RgbPreview'
 import {
   BUTTERWORTH_FILTER_TYPE_LABELS,
+  ButterworthFilterType,
   RGB_EFFECT_MODES,
   type ConnectionPhase,
   type CrossoverState,
@@ -97,6 +102,23 @@ import './App.css'
 
 function nowId(): string {
   return `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+}
+
+/**
+ * DacLR Butterworth that typically removes almost all music from satellite outs
+ * (same failure mode as the earlier “Apply Butterworth → silence” bug).
+ * DRC freqs alone never split L vs R — this is the shared DacLR path.
+ */
+function dacLrLikelySilencing(crossover: CrossoverState): string | null {
+  if (crossover.filter === 'off') return null
+  const cut = crossover.cutFreqHz
+  if (crossover.filterType === ButterworthFilterType.LowPass && cut < 400) {
+    return `DacLR Filter is Low Pass @ ${cut} Hz — satellites hear mostly bass; mid/horn content is gone. Use Filter Off (full-range) or High Pass for sats.`
+  }
+  if (crossover.filterType === ButterworthFilterType.HighPass && cut > 5000) {
+    return `DacLR Filter is High Pass @ ${cut} Hz — mid/low content is gone. Lower the cut or turn Filter Off.`
+  }
+  return null
 }
 
 function createInitialDevice(): DeviceSnapshot {
@@ -216,9 +238,22 @@ function applyParsedNotify(
         }
       }
       return prev
+    case 'sys-dac':
+      if (parsed.info.type === SystemControlType.Dac0) {
+        return { ...prev, dac0: parsed.info }
+      }
+      if (parsed.info.type === SystemControlType.Dac1) {
+        return { ...prev, dac1: parsed.info }
+      }
+      return prev
     default:
       return prev
   }
+}
+
+function formatDacVolumeDb(db: number): string {
+  if (db === Number.NEGATIVE_INFINITY || !Number.isFinite(db)) return 'silent'
+  return `${db.toFixed(1)} dB`
 }
 
 function BoardConfirmLine({ status }: { status: BoardConfirmStatus }) {
@@ -270,6 +305,7 @@ export default function App() {
   const [butterXConfirm, setButterXConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [rgbConfirm, setRgbConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
   const [volumeConfirm, setVolumeConfirm] = useState<BoardConfirmStatus>(IDLE_CONFIRM)
+  const [dacForceNote, setDacForceNote] = useState<string | null>(null)
 
   const deviceRef = useRef(device)
   const eqSlotRef = useRef(eqSlot)
@@ -502,6 +538,17 @@ export default function App() {
       buildAskSystemControl(SystemControlType.MainInfo),
       SystemControlType.MainInfo,
       'sys-01',
+    )
+    // DAC0/DAC1 hold LeftMute / RightEnable / L-R volumes — can silence L only.
+    await askOpcode(
+      buildAskSystemControl(SystemControlType.Dac0),
+      SystemControlType.Dac0,
+      'dac0-09',
+    )
+    await askOpcode(
+      buildAskSystemControl(SystemControlType.Dac1),
+      SystemControlType.Dac1,
+      'dac1-0a',
     )
     const effectMain = await askOpcode(
       buildAskEffectMainInfo(),
@@ -829,35 +876,52 @@ export default function App() {
     [pushLog],
   )
 
-  const applyDrcBlob = useCallback(async () => {
+  /**
+   * Write DRC crossoverFreq1/2 only via read-modify-write.
+   * A full `buildDrcPayload` skeleton would zero thresholds/attacks/pregains and
+   * force enable=1 — that clobbers stock DacLR:Drc (`0x91`) compressor state.
+   */
+  const applyDrcBlob = useCallback(async (): Promise<boolean> => {
     const ble = sessionRef.current
     if (!ble || phaseRef.current !== 'ready') {
       setDrcConfirm(unconfirmedStatus('drc', 'not connected'))
-      return
+      return false
     }
     const snap = deviceRef.current
     const slot = drcSlotRef.current
-    const expected = {
-      crossoverFreq1Hz: snap.crossover.freq1Hz,
-      crossoverFreq2Hz: snap.crossover.freq2Hz,
-      enable: true as const,
-    }
+    const freq1Hz = snap.crossover.freq1Hz
+    const freq2Hz = snap.crossover.freq2Hz
     setDrcConfirm(pendingConfirm('drc'))
     try {
-      await ble.write(
-        buildEffectWrite(
-          slot,
-          buildDrcPayload({
-            crossoverFreq1Hz: expected.crossoverFreq1Hz,
-            crossoverFreq2Hz: expected.crossoverFreq2Hz,
-          }),
-        ),
-        'drc-crossover',
-      )
+      const before = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}-before-drc`)
+      let payload: Uint8Array
+      let expectedEnable: boolean | undefined
+      if (before?.kind === 'drc' && before.words.length >= 27) {
+        payload = patchDrcCrossoverFreqs(before.words, freq1Hz, freq2Hz)
+        expectedEnable = before.enable
+      } else {
+        // Board ask failed — last-resort skeleton (ratio 1:1, does not mute by design).
+        payload = buildDrcPayload({
+          crossoverFreq1Hz: freq1Hz,
+          crossoverFreq2Hz: freq2Hz,
+          enable: true,
+        })
+        expectedEnable = true
+        pushLog({
+          direction: 'info',
+          label: 'DRC ask-before failed — wrote skeleton blob (freq patch preferred)',
+        })
+      }
+      const expected = {
+        crossoverFreq1Hz: freq1Hz,
+        crossoverFreq2Hz: freq2Hz,
+        enable: expectedEnable,
+      }
+      await ble.write(buildEffectWrite(slot, payload), 'drc-crossover')
       const parsed = await askEffectDetailParsed(ble, slot, `ask-effect-${slot}`)
       if (!parsed || parsed.kind !== 'drc') {
         setDrcConfirm(unconfirmedStatus('drc', parsed ? `unexpected ${parsed.kind}` : 'no notify'))
-        return
+        return false
       }
       const diff = compareDrc(expected, {
         crossoverFreq1Hz: parsed.crossoverFreq1Hz,
@@ -865,11 +929,13 @@ export default function App() {
         enable: parsed.enable,
       })
       setDrcConfirm(diff ? mismatchStatus('drc', diff) : confirmedStatus('drc'))
+      return !diff
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       setDrcConfirm(unconfirmedStatus('drc', message))
       pushLog({ direction: 'error', label: message })
+      return false
     }
   }, [askEffectDetailParsed, pushLog])
 
@@ -992,7 +1058,7 @@ export default function App() {
     setXoverApplyNote('Saving crossover (DRC + DacLR + DacX sub)…')
     setError(null)
     try {
-      await applyDrcBlob()
+      const drcOk = await applyDrcBlob()
       const butterOk = await applyButterworth()
       const butterXOk = await applyButterworthX()
       const snap = deviceRef.current
@@ -1004,12 +1070,12 @@ export default function App() {
         snap.crossover.subFilter === 'off'
           ? 'DacX sub bypass'
           : `DacX sub LP/HP · cut ${snap.crossover.subCutFreqHz} Hz`
-      const ok = butterOk && butterXOk
-      setXoverApplyNote(
-        ok
-          ? `Crossover saved (RAM): DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel} · ${subLabel}`
-          : `Crossover save finished with confirm issues — see DacLR / DacX status below.`,
-      )
+      const ok = drcOk && butterOk && butterXOk
+      const silenceHint = dacLrLikelySilencing(snap.crossover)
+      const base = ok
+        ? `Crossover saved (RAM): DRC ${snap.crossover.freq1Hz}/${snap.crossover.freq2Hz} Hz · ${butterLabel} · ${subLabel}`
+        : `Crossover save finished with confirm issues — see DRC / DacLR / DacX status below.`
+      setXoverApplyNote(silenceHint ? `${base} — Warning: ${silenceHint}` : base)
       pushLog({
         direction: 'info',
         label: `Save crossover → DRC + DacLR (${snap.crossover.filter}) + DacX (${snap.crossover.subFilter})`,
@@ -1182,6 +1248,89 @@ export default function App() {
     },
     [pushLog, withSuppressedIngest],
   )
+
+  /**
+   * Read-modify-write Sys DAC0/DAC1: AllEnable + AllUnMute + 0 dB L/R volumes.
+   * Also raises Music vol to 100 and AppMode to BT play (leaves TWS flash alone).
+   */
+  const forceDacLrFullUnmute = useCallback(async (): Promise<boolean> => {
+    const ble = sessionRef.current
+    if (!ble || phaseRef.current !== 'ready') {
+      setDacForceNote('Connect BLE first — Force L+R needs live DAC0/DAC1.')
+      return false
+    }
+    setDacForceNote('Forcing DAC L+R full / unmute (AllEnable + AllUnMute + 0 dB)…')
+    pushLog({ direction: 'info', label: 'Force L+R full / unmute → DAC0 + DAC1' })
+    try {
+      const patchOne = async (type: number, label: string): Promise<boolean> => {
+        const asked = await withSuppressedIngest([type], async () => {
+          const pending = ble.waitForNotify(
+            (bytes) => notifyOpcode(bytes) === type,
+            BOARD_CONFIRM_TIMEOUT_MS,
+          )
+          await ble.write(buildAskSystemControl(type), `ask-${label}`)
+          const rx = await pending
+          return rx ? parseNotify(rx) : null
+        })
+        if (!asked || asked.kind !== 'sys-dac' || asked.info.words.length < 5) {
+          pushLog({
+            direction: 'error',
+            label: `${label} ask failed — cannot patch mute/volume`,
+          })
+          return false
+        }
+        const payload = patchDacLrFullUnmute(asked.info.words)
+        await ble.write(buildSystemControlWrite(type, payload), `${label}-force-lr`)
+        const confirmed = await withSuppressedIngest([type], async () => {
+          const pending = ble.waitForNotify(
+            (bytes) => notifyOpcode(bytes) === type,
+            BOARD_CONFIRM_TIMEOUT_MS,
+          )
+          await ble.write(buildAskSystemControl(type), `ask-${label}-after`)
+          const rx = await pending
+          return rx ? parseNotify(rx) : null
+        })
+        if (confirmed?.kind === 'sys-dac') {
+          setDevice((prev) => {
+            const next =
+              type === SystemControlType.Dac0
+                ? { ...prev, dac0: confirmed.info }
+                : { ...prev, dac1: confirmed.info }
+            deviceRef.current = next
+            return next
+          })
+          return !confirmed.info.leftSilenced
+        }
+        return false
+      }
+
+      const dac0Ok = await patchOne(SystemControlType.Dac0, 'dac0')
+      const dac1Ok = await patchOne(SystemControlType.Dac1, 'dac1')
+      await applyMusicVolume(100)
+      await ble.write(buildAppMode(AppMode.BtAudioPlay), 'app-mode-bt-force-lr')
+
+      const snap = deviceRef.current
+      const stillLeft =
+        (snap.dac0?.leftSilenced ?? false) || (snap.dac1?.leftSilenced ?? false)
+      if (dac0Ok && dac1Ok && !stillLeft) {
+        setDacForceNote(
+          'DAC L+R forced: AllUnMute + AllEnable + 0 dB both channels, music vol 100, AppMode BT. Play a stereo track. If L is still dead → amp/wiring.',
+        )
+        pushLog({ direction: 'info', label: 'Force L+R full / unmute confirmed' })
+        return true
+      }
+      setDacForceNote(
+        `Force L+R wrote DAC${dac0Ok ? '' : '0?'} ${dac1Ok ? '' : 'DAC1?'} — re-check mute/enable below. Still silent L after play → hardware.`,
+      )
+      return false
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setError(message)
+      setDacForceNote(`Force L+R failed: ${message}`)
+      pushLog({ direction: 'error', label: message })
+      return false
+    }
+  }, [applyMusicVolume, pushLog, withSuppressedIngest])
 
   const updateBand = (index: number, patch: Partial<EqBand>) => {
     setDevice((prev) => {
@@ -1380,19 +1529,26 @@ export default function App() {
         )
       }
 
+      const drcBefore = await askEffectDetailParsed(
+        ble,
+        defaults.drcSlot,
+        `ask-effect-${defaults.drcSlot}-before-reset`,
+      )
+      const drcPayload =
+        drcBefore?.kind === 'drc' && drcBefore.words.length >= 27
+          ? patchDrcCrossoverFreqs(drcBefore.words, xo.freq1Hz, xo.freq2Hz)
+          : buildDrcPayload({
+              crossoverFreq1Hz: xo.freq1Hz,
+              crossoverFreq2Hz: xo.freq2Hz,
+              enable: true,
+            })
       const drcExpected = {
         crossoverFreq1Hz: xo.freq1Hz,
         crossoverFreq2Hz: xo.freq2Hz,
-        enable: true as const,
+        enable: drcBefore?.kind === 'drc' ? drcBefore.enable : true,
       }
       await ble.write(
-        buildEffectWrite(
-          defaults.drcSlot,
-          buildDrcPayload({
-            crossoverFreq1Hz: drcExpected.crossoverFreq1Hz,
-            crossoverFreq2Hz: drcExpected.crossoverFreq2Hz,
-          }),
-        ),
+        buildEffectWrite(defaults.drcSlot, drcPayload),
         'drc-crossover-reset',
       )
       const drcParsed = await askEffectDetailParsed(
@@ -1414,7 +1570,7 @@ export default function App() {
       }
 
       setXoverApplyNote(
-        'Reset crossover written: DacLR + DacX bypass (enable=0), DRC 80/120 Hz. Play music to confirm.',
+        'Reset crossover written: DacLR + DacX bypass (enable=0), DRC freqs 80/120 Hz (other DRC fields preserved). Play music to confirm.',
       )
       pushLog({
         direction: 'info',
@@ -1542,21 +1698,69 @@ export default function App() {
         )
       }
 
+      // Also bypass DacX sub (header Reset previously left 0x9B untouched).
+      const subExpected = {
+        cutFreqHz: xo.subCutFreqHz,
+        filterOrder: xo.subFilterOrder,
+        filterType: xo.subFilterType,
+        enable: false as const,
+      }
+      setButterXConfirm(pendingConfirm('butterworth-x'))
+      await ble.write(
+        buildEffectWrite(
+          defaults.butterSlotX,
+          buildButterworthPayload({
+            enable: false,
+            cutFreqHz: subExpected.cutFreqHz,
+            filterOrder: subExpected.filterOrder,
+            filterType: subExpected.filterType,
+          }),
+        ),
+        'butterworth-x-reset-all-bypass',
+      )
+      const subParsed = await askEffectDetailParsed(
+        ble,
+        defaults.butterSlotX,
+        `ask-effect-${defaults.butterSlotX}`,
+      )
+      if (!subParsed || subParsed.kind !== 'butterworth') {
+        setButterXConfirm(
+          unconfirmedStatus(
+            'butterworth-x',
+            subParsed ? `unexpected ${subParsed.kind}` : 'no notify',
+          ),
+        )
+      } else {
+        const subDiff = compareButterworth(subExpected, {
+          cutFreqHz: subParsed.crossover.cutFreqHz,
+          filterOrder: subParsed.crossover.filterOrder,
+          filterType: subParsed.crossover.filterType,
+          enable: subParsed.crossover.enable,
+        })
+        setButterXConfirm(
+          subDiff ? mismatchStatus('butterworth-x', subDiff) : confirmedStatus('butterworth-x'),
+        )
+      }
+
+      const drcBefore = await askEffectDetailParsed(
+        ble,
+        defaults.drcSlot,
+        `ask-effect-${defaults.drcSlot}-before-reset-all`,
+      )
+      const drcPayload =
+        drcBefore?.kind === 'drc' && drcBefore.words.length >= 27
+          ? patchDrcCrossoverFreqs(drcBefore.words, xo.freq1Hz, xo.freq2Hz)
+          : buildDrcPayload({
+              crossoverFreq1Hz: xo.freq1Hz,
+              crossoverFreq2Hz: xo.freq2Hz,
+              enable: true,
+            })
       const drcExpected = {
         crossoverFreq1Hz: xo.freq1Hz,
         crossoverFreq2Hz: xo.freq2Hz,
-        enable: true as const,
+        enable: drcBefore?.kind === 'drc' ? drcBefore.enable : true,
       }
-      await ble.write(
-        buildEffectWrite(
-          defaults.drcSlot,
-          buildDrcPayload({
-            crossoverFreq1Hz: drcExpected.crossoverFreq1Hz,
-            crossoverFreq2Hz: drcExpected.crossoverFreq2Hz,
-          }),
-        ),
-        'drc-reset-all',
-      )
+      await ble.write(buildEffectWrite(defaults.drcSlot, drcPayload), 'drc-reset-all')
       const drcParsed = await askEffectDetailParsed(
         ble,
         defaults.drcSlot,
@@ -1576,10 +1780,12 @@ export default function App() {
       }
 
       setXoverApplyNote(
-        'Reset crossover written: Butterworth bypass (enable=0), DRC 80/120 Hz.',
+        'Reset crossover written: DacLR + DacX bypass (enable=0), DRC freqs 80/120 Hz.',
       )
 
       const volOk = await applyMusicVolume(defaults.musicVolume)
+      // Best-effort: LeftMute / RightEnable / L-gain=0 are outside EQ/XO resets.
+      const dacOk = await forceDacLrFullUnmute()
       const eqOk = await applyFullEq({
         label: 'eq-reset-all-default',
         snapshot,
@@ -1592,6 +1798,7 @@ export default function App() {
           !volOk ? 'volume' : null,
           !eqOk ? 'EQ' : null,
           !rgbOk ? 'RGB' : null,
+          !dacOk ? 'DAC L+R' : null,
         ].filter(Boolean)
         setResetNote(
           `Reset partial: crossover written; failed ${failed.join(', ')} — see confirm strip / error.`,
@@ -1606,16 +1813,20 @@ export default function App() {
 
       setEqApplyNote('Reset EQ written flat to Music Pre EQ (0x93–95).')
       setResetNote(
-        'Reset written: Default volume, EQ (0x93–95), crossover (Butterworth bypass + DRC), RGB. Not saved to flash.',
+        dacOk
+          ? 'Reset written: Default volume, DAC L+R unmute/0 dB, EQ (0x93–95), crossover bypass + DRC, RGB. Not saved to flash.'
+          : 'Reset written: volume + EQ + crossover + RGB. DAC L+R unmute did not confirm — use Force L+R on TWS tab.',
       )
       pushLog({
         direction: 'info',
-        label: 'Reset all → board (Default volume + EQ 0x93–95 + crossover bypass + RGB; no flash)',
+        label:
+          'Reset all → board (Default volume + DAC L+R full + EQ 0x93–95 + crossover bypass + RGB; no flash)',
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setError(message)
       setButterConfirm(unconfirmedStatus('butterworth', message))
+      setButterXConfirm(unconfirmedStatus('butterworth-x', message))
       setDrcConfirm(unconfirmedStatus('drc', message))
       setResetNote(`Reset UI done; board write failed: ${message}`)
       pushLog({ direction: 'error', label: message })
@@ -1625,6 +1836,7 @@ export default function App() {
     applyMusicVolume,
     applyRgb,
     askEffectDetailParsed,
+    forceDacLrFullUnmute,
     clearResetArm,
     pushLog,
     resetArmed,
@@ -1691,16 +1903,28 @@ export default function App() {
     for (const target of musicAudibleEqSlots(params.eqSlot)) {
       await writeFrame(buildEffectWrite(target, eqPayload), `profile-eq@0x${target.toString(16)}`)
     }
-    await writeFrame(
-      buildEffectWrite(
-        params.drcSlot,
-        buildDrcPayload({
-          crossoverFreq1Hz: params.crossover.freq1Hz,
-          crossoverFreq2Hz: params.crossover.freq2Hz,
-        }),
-      ),
-      'profile-drc',
-    )
+    {
+      const ble = sessionRef.current
+      if (ble) {
+        const before = await askEffectDetailParsed(
+          ble,
+          params.drcSlot,
+          `ask-effect-${params.drcSlot}-before-profile`,
+        )
+        const payload =
+          before?.kind === 'drc' && before.words.length >= 27
+            ? patchDrcCrossoverFreqs(
+                before.words,
+                params.crossover.freq1Hz,
+                params.crossover.freq2Hz,
+              )
+            : buildDrcPayload({
+                crossoverFreq1Hz: params.crossover.freq1Hz,
+                crossoverFreq2Hz: params.crossover.freq2Hz,
+              })
+        await writeFrame(buildEffectWrite(params.drcSlot, payload), 'profile-drc')
+      }
+    }
     await writeFrame(
       buildEffectWrite(
         params.butterSlot,
@@ -1907,6 +2131,17 @@ export default function App() {
               · <Abbr term="mclk" /> {device.sysMain.mclkSourceLabel}
             </p>
           ) : null}
+          {device.dac0?.leftSilenced || device.dac1?.leftSilenced ? (
+            <p className="meta-line warn-line">
+              DAC left silenced (
+              {[device.dac0, device.dac1]
+                .filter((d) => d?.leftSilenced)
+                .map((d) => `0x${d!.type.toString(16)} ${d!.muteLabel}/${d!.enableLabel}`)
+                .join(', ')}
+              ) — use <strong title={tip('Force L+R full')}>Force L+R full / unmute</strong> on TWS
+              tab.
+            </p>
+          ) : null}
           {device.effectSlots || device.appMode !== undefined ? (
             <p className="meta-line">
               {device.appMode !== undefined ? (
@@ -2074,6 +2309,15 @@ export default function App() {
               >
                 Mute
               </button>
+              <button
+                type="button"
+                className="btn primary"
+                title={tip('Force L+R full')}
+                disabled={phase !== 'ready'}
+                onClick={() => void forceDacLrFullUnmute()}
+              >
+                Force L+R full / unmute
+              </button>
               <label>
                 Music vol
                 <ModValueInput
@@ -2090,6 +2334,29 @@ export default function App() {
               </label>
             </div>
             <BoardConfirmLine status={volumeConfirm} />
+            {dacForceNote ? <p className="eq-apply-note">{dacForceNote}</p> : null}
+            {device.dac0 || device.dac1 ? (
+              <div className="dac-channel-status" aria-live="polite">
+                {[device.dac0, device.dac1].filter(Boolean).map((dac) =>
+                  dac ? (
+                    <p
+                      key={dac.type}
+                      className={dac.leftSilenced ? 'meta-line warn-line' : 'meta-line'}
+                    >
+                      DAC0x{dac.type.toString(16)} mute=<code>{dac.muteLabel}</code> enable=
+                      <code>{dac.enableLabel}</code> · L {formatDacVolumeDb(dac.leftVolumeDb)} · R{' '}
+                      {formatDacVolumeDb(dac.rightVolumeDb)}
+                      {dac.leftSilenced ? ' · LEFT SILENCED by DAC' : ''}
+                    </p>
+                  ) : null,
+                )}
+              </div>
+            ) : phase === 'ready' ? (
+              <p className="hint">
+                After Connect, DAC0/DAC1 mute + L/R volumes appear here (probe{' '}
+                <code>00 09</code> / <code>00 0A</code>).
+              </p>
+            ) : null}
           </section>
         ) : null}
 
@@ -2274,12 +2541,15 @@ export default function App() {
               <Abbr term="Crossover" /> / <Abbr term="DRC" />
             </h2>
             <p className="section-copy">
-              <strong>DacLR</strong> (L/R satellites) + <strong>DacX</strong> (2.1 sub / SW). Edits
-              stay in the UI until <strong title={tip('Save crossover')}>Save</strong> (RAM) or{' '}
+              <strong>DacLR</strong> (shared L+R sats) + <strong>DacX</strong> (2.1 sub / SW).{' '}
+              <Abbr term="DRC" /> freqs are compressor band splits — they do <em>not</em> make L =
+              mid and R = highs. Edits stay in the UI until{' '}
+              <strong title={tip('Save crossover')}>Save</strong> (RAM) or{' '}
               <strong title={tip('Save crossover to flash')}>Save to flash</strong> (
-              <code>00 FD</code>). Sub cut is typically <strong>LP @ 80–120 Hz</strong> with Sub
-              filter on. Leave DacLR Filter <strong>off</strong> for full-range sats (or HP at the
-              same cut). Silence? <strong title={tip('Reset crossover')}>Reset crossover</strong>.
+              <code>00 FD</code>). Sub: <strong>LP @ 80–120 Hz</strong> with Sub filter on. Sats:
+              Filter <strong>off</strong> (full-range) or <strong>High Pass</strong> at the same
+              cut — never Low Pass at a low cut (that mutes mids). Quiet path?{' '}
+              <strong title={tip('Reset crossover')}>Reset crossover</strong>.
             </p>
             {xoverApplyNote ? <p className="eq-apply-note">{xoverApplyNote}</p> : null}
             <CrossoverViz crossover={device.crossover} onChange={updateCrossover} />
@@ -2365,8 +2635,8 @@ export default function App() {
                 <Abbr term="DRC Freq 1" tabIndex={-1} />
                 <ModValueInput
                   aria-label="DRC frequency 1"
-                  min={20}
-                  max={20_000}
+                  min={XO_FREQ_MIN_HZ}
+                  max={XO_FREQ_MAX_HZ}
                   step={1}
                   suffix="Hz"
                   value={device.crossover.freq1Hz}
@@ -2382,8 +2652,8 @@ export default function App() {
                 <Abbr term="DRC Freq 2" tabIndex={-1} />
                 <ModValueInput
                   aria-label="DRC frequency 2"
-                  min={20}
-                  max={20_000}
+                  min={XO_FREQ_MIN_HZ}
+                  max={XO_FREQ_MAX_HZ}
                   step={1}
                   suffix="Hz"
                   value={device.crossover.freq2Hz}
@@ -2411,8 +2681,8 @@ export default function App() {
                 Butterworth cut
                 <ModValueInput
                   aria-label="Butterworth cut frequency"
-                  min={20}
-                  max={20_000}
+                  min={XO_FREQ_MIN_HZ}
+                  max={XO_FREQ_MAX_HZ}
                   step={1}
                   suffix="Hz"
                   value={device.crossover.cutFreqHz}
@@ -2508,8 +2778,8 @@ export default function App() {
                 Sub cut
                 <ModValueInput
                   aria-label="DacX sub cut frequency"
-                  min={20}
-                  max={500}
+                  min={XO_FREQ_MIN_HZ}
+                  max={XO_FREQ_MAX_HZ}
                   step={1}
                   suffix="Hz"
                   value={device.crossover.subCutFreqHz}
