@@ -10,6 +10,19 @@ export type ConnectionPhase =
 
 export type TwsRole = 'unknown' | 'master' | 'slave' | 'standalone'
 
+/**
+ * Board↔board TWS link state (not the Mac Web Bluetooth GATT session).
+ * Driven by `EF` AppMode + `F0 FD` RawMessage events — firmware does not
+ * expose a peer name/MAC on these messages.
+ */
+export type TwsLinkState = 'unknown' | 'unpaired' | 'pairing' | 'linked' | 'link-loss'
+
+export interface TwsLastEvent {
+  id: number
+  label: string
+  at: string
+}
+
 export interface GattMap {
   serviceUuid: string
   writeUuid: string
@@ -166,6 +179,10 @@ export interface DeviceSnapshot {
   name: string
   twsRole: TwsRole
   twsNetworking: boolean
+  /** Board↔board TWS link (events + AppMode); starts unknown until probe/event. */
+  twsLink: TwsLinkState
+  /** Last TWS-related RawMessage (`F0 FD`) observed on notify, if any. */
+  twsLastEvent?: TwsLastEvent
   musicVolume: number
   eqBands: EqBand[]
   /** Master EQ enable (`MvsEffEQ.enable`). */

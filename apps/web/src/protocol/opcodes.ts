@@ -199,6 +199,10 @@ export const RawMessage = {
   VocalCut: 0x7f6c,
   Mute: 0x7f6d,
   BtConnectCtrl: 0x7f78,
+  /** Device-service notify: TWS slave linked (`MSG_DEVICE_SERVICE_TWS_SLAVE_CONNECTED`). */
+  DeviceServiceTwsSlaveConnected: 0x7f14,
+  /** Device-service notify: TWS slave unlinked (`MSG_DEVICE_SERVICE_TWS_SLAVE_DISCONNECT`). */
+  DeviceServiceTwsSlaveDisconnect: 0x7f15,
   TwsPairing: 0x7f7e,
   TwsClearPairedList: 0x7f7f,
   TwsReconnect: 0x7f80,

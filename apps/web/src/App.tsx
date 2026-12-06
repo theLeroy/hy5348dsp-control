@@ -60,9 +60,12 @@ import {
   SystemControlType,
 } from './protocol/opcodes'
 import {
+  appModeLabel,
+  mergeTwsFromAppMode,
+  mergeTwsFromRawMessage,
   parseNotify,
   summarizeParsedNotify,
-  twsRoleFromAppMode,
+  twsLinkLabel,
   type ParsedNotify,
 } from './protocol/parsers'
 import { CrossoverViz } from './crossover/CrossoverViz'
@@ -127,6 +130,7 @@ function createInitialDevice(): DeviceSnapshot {
     name: 'HY5348DSP',
     twsRole: 'unknown',
     twsNetworking: false,
+    twsLink: 'unknown',
     musicVolume: defaults.musicVolume,
     eqBands: defaults.eqBands,
     eqEnable: true,
@@ -222,12 +226,19 @@ function applyParsedNotify(
       }
     case 'app-mode': {
       const primary = parsed.info.primary
-      const role = twsRoleFromAppMode(primary)
+      const tws = mergeTwsFromAppMode(
+        {
+          twsRole: prev.twsRole,
+          twsNetworking: prev.twsNetworking,
+          twsLink: prev.twsLink,
+          ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+        },
+        primary,
+      )
       return {
         ...prev,
         appMode: primary ?? undefined,
-        twsRole: role === 'unknown' ? prev.twsRole : role,
-        twsNetworking: role === 'slave' || prev.twsNetworking,
+        ...tws,
       }
     }
     case 'func-control':
@@ -236,6 +247,18 @@ function applyParsedNotify(
           ...prev,
           musicVolume: Math.max(0, Math.min(100, parsed.info.value)),
         }
+      }
+      if (parsed.info.type === FuncControlType.RawMessage) {
+        const tws = mergeTwsFromRawMessage(
+          {
+            twsRole: prev.twsRole,
+            twsNetworking: prev.twsNetworking,
+            twsLink: prev.twsLink,
+            ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+          },
+          parsed.info.value,
+        )
+        if (tws) return { ...prev, ...tws }
       }
       return prev
     case 'sys-dac':
@@ -637,6 +660,14 @@ export default function App() {
         setVolumeConfirm(IDLE_CONFIRM)
         setResetNote(null)
         setResetArmed(false)
+        setDevice((d) => ({
+          ...d,
+          twsRole: 'unknown',
+          twsNetworking: false,
+          twsLink: 'unknown',
+          twsLastEvent: undefined,
+          appMode: undefined,
+        }))
         if (resetArmTimerRef.current != null) {
           clearTimeout(resetArmTimerRef.current)
           resetArmTimerRef.current = null
@@ -672,7 +703,10 @@ export default function App() {
       }
 
       setPhase('ready')
-      setDevice((d) => ({ ...d, name: 'HY5348DSP' }))
+      setDevice((d) => ({
+        ...d,
+        name: next.bleName ?? d.name ?? 'HY5348DSP',
+      }))
       pushLog({ direction: 'info', label: 'Session ready' })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -1843,7 +1877,13 @@ export default function App() {
   ])
 
   const setTwsRole = async (role: Exclude<TwsRole, 'unknown'>) => {
-    setDevice((d) => ({ ...d, twsRole: role, twsNetworking: role !== 'standalone' }))
+    setDevice((d) => ({
+      ...d,
+      twsRole: role,
+      twsNetworking: role !== 'standalone',
+      twsLink:
+        role === 'standalone' ? 'unpaired' : role === 'master' ? 'pairing' : d.twsLink === 'linked' ? 'linked' : 'unknown',
+    }))
     await writeFrame(buildTwsCommand(role), `tws-${role}`)
   }
 
@@ -2142,15 +2182,18 @@ export default function App() {
               tab.
             </p>
           ) : null}
-          {device.effectSlots || device.appMode !== undefined ? (
+          {device.effectSlots || device.appMode !== undefined || device.twsRole !== 'unknown' ? (
             <p className="meta-line">
+              <span title={tip('TWS status')}>
+                TWS {device.twsRole}/{twsLinkLabel(device.twsLink)}
+              </span>
               {device.appMode !== undefined ? (
                 <>
+                  {' · '}
                   <Abbr term="AppMode" /> 0x{device.appMode.toString(16)}
                 </>
               ) : null}
-              {device.appMode !== undefined && device.effectSlots ? ' · ' : null}
-              {device.effectSlots ? `effects ${device.effectSlots.length}` : null}
+              {device.effectSlots ? ` · effects ${device.effectSlots.length}` : null}
               {' · '}
               <Abbr term="RGB" /> {device.rgb.effectMode} / {device.rgb.ledCount} leds ·{' '}
               <Abbr term="bri" /> {device.rgb.brightness}
@@ -2233,6 +2276,42 @@ export default function App() {
               AppMode for the selected role, then <code>00 FD</code> so EQ/DRC/Butterworth RAM
               survives power-off.
             </p>
+            <div className="probe-summary" title={tip('TWS status')}>
+              <p>
+                <strong>Role</strong> {device.twsRole}
+                {device.twsNetworking ? ' · networking' : ''}
+              </p>
+              <p>
+                <strong>Link</strong> {twsLinkLabel(device.twsLink)}
+                {device.twsLink === 'linked' ? ' (board↔board)' : ''}
+              </p>
+              <p>
+                <strong>Peer</strong> not exposed by firmware (TWS msgs have no name/MAC)
+              </p>
+              <p>
+                <strong>
+                  <Abbr term="AppMode" plain tabIndex={-1} />
+                </strong>{' '}
+                {appModeLabel(device.appMode ?? null)}
+                {device.name ? (
+                  <>
+                    {' '}
+                    · this board <code>{device.name}</code>
+                  </>
+                ) : null}
+              </p>
+              {device.twsLastEvent ? (
+                <p>
+                  <strong>Last event</strong> {device.twsLastEvent.label}{' '}
+                  <code>0x{device.twsLastEvent.id.toString(16)}</code>
+                </p>
+              ) : (
+                <p>
+                  <strong>Last event</strong> — (listen for{' '}
+                  <code>F0 FD</code> connected / disconnect / link-loss)
+                </p>
+              )}
+            </div>
             {twsFlashNote ? <p className="eq-apply-note">{twsFlashNote}</p> : null}
             <div className="role-grid">
               {(['master', 'slave', 'standalone'] as const).map((role) => (
@@ -2280,7 +2359,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn ghost"
-                title={tip('Ask APP_MODE')}
+                title={tip('Ask APP_MODE refresh')}
                 onClick={() => void writeFrame(buildAskFirmwareAppMode(), 'ask-app-mode')}
               >
                 Ask APP_MODE

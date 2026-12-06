@@ -75,6 +75,12 @@ export class Hy5348BleSession {
     return Boolean(this.server?.connected)
   }
 
+  /** Advertised GATT device name (local board), if the browser provides one. */
+  get bleName(): string | null {
+    const name = this.device?.name?.trim()
+    return name ? name : null
+  }
+
   async connect(device?: BluetoothDevice, extraServices: string[] = []): Promise<GattMap> {
     this.device = device ?? (await requestHy5348Device(extraServices))
     this.device.addEventListener('gattserverdisconnected', () => this.handlers.onDisconnected())

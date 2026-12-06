@@ -81,6 +81,10 @@ export const GLOSSARY = {
   'Force L+R full':
     'Read Sys DAC0 (00 09) + DAC1 (00 0A), patch enable=AllEnable, mute=AllUnMute, left/right volume=0 dB (Q312), write back, set music vol 100 and AppMode BT. Fixes LeftMute / RightEnable / zero L gain — the only protocol path that can silence left alone. Does not change PGA line enables or flash.',
   'TWS pairing': 'Send the TWS pairing message so two speakers can link as a wireless stereo pair.',
+  'TWS status':
+    'Board↔board TWS link state (not the Mac Web Bluetooth session). Role from AppMode EF (0x14=slave; 0x06=BT play used by both master and standalone) plus F0 FD RawMessage events (MASTER/SLAVE_CONNECTED, DISCONNECT, LINKLOSS). Firmware does not send peer name or MAC on those messages.',
+  'Ask APP_MODE refresh':
+    'Re-read firmware AppMode (opcode EF) to refresh the TWS role hint. Link state still depends on live F0 FD events.',
   Save:
     'Write the full EQ blob to Music Pre EQ (0x93) plus DacLR Pre/Out (0x94/0x95), ask-detail, and compare. RAM only — no reboot/flash required to hear. Stock pointType is 4.',
   'Save to flash':

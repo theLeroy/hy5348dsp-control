@@ -7,8 +7,11 @@
 
 import { parseQ312DbValue, qSpecialToDouble, rgbStateFromBytes } from './commands'
 import {
+  AppMode,
+  FuncControlType,
   HY5348_EFFECT_SLOT_TYPES,
   Opcode,
+  RawMessage,
   SYSTEM_DIGITAL_ENABLE_LABELS,
   SYSTEM_DIGITAL_MUTE_LABELS,
   SystemControlType,
@@ -16,7 +19,15 @@ import {
   SystemDigitalMute,
 } from './opcodes'
 import { isA55A, notifyOpcode } from './framing'
-import type { CrossoverState, DacChannelSnapshot, EqBand, RgbState, TwsRole } from './types'
+import type {
+  CrossoverState,
+  DacChannelSnapshot,
+  EqBand,
+  RgbState,
+  TwsLastEvent,
+  TwsLinkState,
+  TwsRole,
+} from './types'
 
 export const SYSTEM_STATUS_LABELS = ['Standard', 'Sleep'] as const
 export const SYSTEM_RESET_LABELS = ['Standard', 'Reset'] as const
@@ -330,11 +341,196 @@ export function parseSysDacNotify(data: Uint8Array): DacChannelSnapshot | null {
   return parseSysDacFromWords(opcode, parseNotifyWords(data))
 }
 
+/** Map firmware AppMode to a TWS role hint. Master shares `BtAudioPlay` with standalone. */
 export function twsRoleFromAppMode(mode: number | null | undefined): TwsRole {
-  if (mode === 0x14) return 'slave'
-  if (mode === 0x06) return 'standalone'
+  if (mode === AppMode.TwsSlavePlay) return 'slave'
+  if (mode === AppMode.BtAudioPlay) return 'standalone'
   if (mode == null) return 'unknown'
   return 'unknown'
+}
+
+export function appModeLabel(mode: number | null | undefined): string {
+  if (mode == null) return '—'
+  if (mode === AppMode.TwsSlavePlay) return `TwsSlavePlay (0x${mode.toString(16)})`
+  if (mode === AppMode.BtAudioPlay) return `BtAudioPlay (0x${mode.toString(16)})`
+  if (mode === AppMode.Idle) return `Idle (0x${mode.toString(16)})`
+  return `0x${mode.toString(16)}`
+}
+
+export function twsLinkLabel(link: TwsLinkState): string {
+  switch (link) {
+    case 'linked':
+      return 'linked'
+    case 'unpaired':
+      return 'unpaired'
+    case 'pairing':
+      return 'pairing / reconnecting'
+    case 'link-loss':
+      return 'link-loss'
+    default:
+      return 'unknown'
+  }
+}
+
+const RAW_MESSAGE_LABELS: Readonly<Record<number, string>> = {
+  [RawMessage.DeviceServiceTwsSlaveConnected]: 'MSG_DEVICE_SERVICE_TWS_SLAVE_CONNECTED',
+  [RawMessage.DeviceServiceTwsSlaveDisconnect]: 'MSG_DEVICE_SERVICE_TWS_SLAVE_DISCONNECT',
+  [RawMessage.TwsPairing]: 'MSG_BT_TWS_PAIRING',
+  [RawMessage.TwsClearPairedList]: 'MSG_BT_TWS_CLEAR_PAIRED_LIST',
+  [RawMessage.TwsReconnect]: 'MSG_BT_TWS_RECONNECT',
+  [RawMessage.TwsDisconnect]: 'MSG_BT_TWS_DISCONNECT',
+  [RawMessage.TwsLinkloss]: 'MSG_BT_TWS_LINKLOSS',
+  [RawMessage.TwsSlaveMode]: 'MSG_BT_TWS_SLAVE_MODE',
+  [RawMessage.TwsMasterConnected]: 'MSG_BT_TWS_MASTER_CONNECTED',
+  [RawMessage.TwsSlaveConnected]: 'MSG_BT_TWS_SLAVE_CONNECTED',
+  [RawMessage.TwsAudioStart]: 'MSG_BT_TWS_AUDIO_START',
+  [RawMessage.TwsOutMode]: 'MSG_BT_TWS_OUT_MODE',
+  [RawMessage.TwsDisconnectRemind]: 'MSG_BT_TWS_DISCONNECT_REMIND',
+}
+
+export function rawMessageLabel(id: number): string {
+  return RAW_MESSAGE_LABELS[id] ?? `MSG 0x${id.toString(16)}`
+}
+
+export type TwsSnapshotFields = {
+  twsRole: TwsRole
+  twsNetworking: boolean
+  twsLink: TwsLinkState
+  twsLastEvent?: TwsLastEvent
+}
+
+/**
+ * Merge `EF` AppMode into TWS fields.
+ * Master has no dedicated AppMode (stays on BtAudioPlay) — keep an already-known
+ * master/link state instead of forcing standalone.
+ */
+export function mergeTwsFromAppMode(
+  prev: TwsSnapshotFields,
+  mode: number | null | undefined,
+): TwsSnapshotFields {
+  if (mode === AppMode.TwsSlavePlay) {
+    const link: TwsLinkState =
+      prev.twsLink === 'linked' ||
+      prev.twsLink === 'pairing' ||
+      prev.twsLink === 'link-loss'
+        ? prev.twsLink
+        : 'unknown'
+    return {
+      twsRole: 'slave',
+      twsNetworking: true,
+      twsLink: link,
+      ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+    }
+  }
+
+  if (mode === AppMode.BtAudioPlay) {
+    // Master uses the same AppMode as standalone — preserve an explicit master
+    // role or a master-side link event. Leaving TwsSlavePlay → not slave.
+    if (prev.twsRole === 'master') {
+      return {
+        twsRole: 'master',
+        twsNetworking: true,
+        twsLink: prev.twsLink === 'unknown' ? 'pairing' : prev.twsLink,
+        ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+      }
+    }
+    if (
+      prev.twsRole !== 'slave' &&
+      (prev.twsLink === 'linked' || prev.twsLink === 'pairing')
+    ) {
+      return {
+        twsRole: 'master',
+        twsNetworking: true,
+        twsLink: prev.twsLink,
+        ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+      }
+    }
+    return {
+      twsRole: 'standalone',
+      twsNetworking: false,
+      twsLink: 'unpaired',
+      ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+    }
+  }
+
+  return {
+    twsRole: prev.twsRole,
+    twsNetworking: prev.twsNetworking,
+    twsLink: prev.twsLink,
+    ...(prev.twsLastEvent ? { twsLastEvent: prev.twsLastEvent } : {}),
+  }
+}
+
+/**
+ * Apply a `F0 FD` RawMessage id to TWS fields. Returns null when the message
+ * is unrelated to TWS link/role. Firmware events carry **no peer identity**.
+ */
+export function mergeTwsFromRawMessage(
+  prev: TwsSnapshotFields,
+  msgId: number,
+  at: string = new Date().toISOString(),
+): TwsSnapshotFields | null {
+  const event: TwsLastEvent = { id: msgId, label: rawMessageLabel(msgId), at }
+
+  switch (msgId) {
+    case RawMessage.TwsMasterConnected:
+      return {
+        twsRole: 'master',
+        twsNetworking: true,
+        twsLink: 'linked',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsSlaveConnected:
+    case RawMessage.DeviceServiceTwsSlaveConnected:
+      return {
+        twsRole: 'slave',
+        twsNetworking: true,
+        twsLink: 'linked',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsPairing:
+    case RawMessage.TwsReconnect:
+      return {
+        twsRole: prev.twsRole === 'slave' ? 'slave' : 'master',
+        twsNetworking: true,
+        twsLink: 'pairing',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsSlaveMode:
+      return {
+        twsRole: 'slave',
+        twsNetworking: true,
+        twsLink: prev.twsLink === 'linked' ? 'linked' : 'unknown',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsLinkloss:
+      return {
+        twsRole: prev.twsRole,
+        twsNetworking: false,
+        twsLink: 'link-loss',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsDisconnect:
+    case RawMessage.TwsOutMode:
+    case RawMessage.TwsDisconnectRemind:
+    case RawMessage.DeviceServiceTwsSlaveDisconnect:
+    case RawMessage.TwsClearPairedList:
+      return {
+        twsRole: prev.twsRole === 'master' || prev.twsRole === 'slave' ? 'standalone' : prev.twsRole,
+        twsNetworking: false,
+        twsLink: 'unpaired',
+        twsLastEvent: event,
+      }
+    case RawMessage.TwsAudioStart:
+      return {
+        twsRole: prev.twsRole,
+        twsNetworking: true,
+        twsLink: prev.twsLink === 'unpaired' ? 'linked' : prev.twsLink === 'unknown' ? 'linked' : prev.twsLink,
+        twsLastEvent: event,
+      }
+    default:
+      return null
+  }
 }
 
 /** Dispatch a single ab03 notify into a typed parse result. */
@@ -434,6 +630,9 @@ export function summarizeParsedNotify(parsed: ParsedNotify): string {
     case 'app-mode':
       return `app-mode [${parsed.info.modes.map((m) => `0x${m.toString(16)}`).join(',')}]`
     case 'func-control':
+      if (parsed.info.type === FuncControlType.RawMessage) {
+        return `raw-msg ${rawMessageLabel(parsed.info.value)} (0x${parsed.info.value.toString(16)})`
+      }
       return `func type=0x${parsed.info.type.toString(16)} val=${parsed.info.value}`
     default:
       return `op=0x${(parsed.opcode & 0xff).toString(16)}`
